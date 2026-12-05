@@ -16,6 +16,8 @@ SteamOS 3.9 ships suspend-then-hibernate (`/usr/lib/systemd/sleep.conf.d/steamos
   - resets `boot-attempts` with `holo-bootconf` after every non-suspend resume. Each resume from S4 counts as a boot attempt (observed 0 → 1). Valve's `hibernate-post.sh` resets it only for plain `hibernate`, so with s-t-h the counter climbed until the boot-failure menu appeared.
   - unloads `rtw88_8822ce` (LCD Wi-Fi) before sleep and reloads it after, retrying once. Without this, Wi-Fi failed after S4 (`mac power on failed`) and the next deep S3 suspend hung. Override the module with `wifi_module=<name|none>` in `/etc/deck-hibernate/state`. OLED (`ath11k`) is left to Valve's own reload logic.
   - repairs Bluetooth (rebinds `hci_uart_qca` on OLED, restarts `btusb` and bluetoothd on LCD) if it was on before sleep and is off after.
+  - **staged update:** before sleep, compares `steamos-bootconf this-image` with `selected-image`. If they differ, an update is waiting for a restart, and resuming a hibernation image into the other OS slot would cold boot. It then writes `/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-staged.conf` (`HibernateDelaySec=30d`) for this one sleep. systemd-sleep reads sleep.conf after the hook runs, so it applies straight away. `post` removes it. `status` shows a WARN line while an update is staged.
+  - **early timer wake:** the RTC alarm has 1-second resolution and the kernel rounds the wake time down, so the hibernate timer can wake the Deck up to 1 s early. systemd-sleep then checks its own timer, finds it hasn't expired, assumes a person woke the Deck and stays awake. Seen on the test Deck: entered S3 at 22:11:56.26 with a 60 s delay, woke at 22:12:55.59. `post` treats a `suspend-then-hibernate` wake within 3 s of the delay, on battery, as this case and queues `systemctl hibernate` with `systemd-run --on-active=3`, outside the sleep transaction that is still finishing.
 - `pause` writes `90-deck-hibernate-pause.conf` (plain suspend), which persists until `unpause`.
 
 ## Files
@@ -43,6 +45,13 @@ To see systemd-sleep's decisions, add `Environment=SYSTEMD_LOG_LEVEL=debug` to a
 
 ## Testing
 
+Test switches in `/etc/deck-hibernate/state` (remove them afterwards):
+
+- `simulate_staged=1` makes the staged-update check fire. `test` refuses to run while it's set, so start the sleep by hand: write a 60 s `HibernateDelaySec` to the test drop-in, then `systemctl suspend`.
+- `simulate_early_wake=1` treats any `suspend-then-hibernate` wake as an early timer wake. Press power before the timer runs out; the hook should hibernate a few seconds later.
+
+**Steam's idle timer:** a test started over SSH doesn't reset Steam's inactivity timer, and that timer counts time spent asleep. If nobody has touched the Deck for longer than the battery sleep timer (5 min on the test Deck), Steam suspends again about 1 s after resume (`ComputeNextPowerState: active: 366 < 300` in Steam's logs). This doesn't happen when the owner sleeps the Deck through Steam. Touch the Deck before starting a test.
+
 `dev/stress-test.sh N [hibernate_after_secs] [awake_secs]` runs N cycles through the real sleep path. It takes a few extra steps:
 
 1. Copy it to the Deck.
@@ -60,10 +69,19 @@ Results go to `/var/log/deck-hibernate-stress.log`. That log records the mode, t
 - **v2.0, 6-cycle run:** Wi-Fi died after the first S4 and a later S3 hung, which needed a forced power-off. That led to the v2.1 Wi-Fi reload.
 - **v2.1, 6 cycles in Game Mode:**
   - 5 cycles hibernated and resumed cleanly. Wi-Fi reloaded on the first try every time, Bluetooth was up, the boot counter went 1 → 0, and the boot_id never changed.
-  - 1 cycle came back from the suspend phase without hibernating, so the Deck stayed awake. The rerun with debug logging hibernated normally. The most likely cause is an early wake from something other than the timer, shortly after unplugging; systemd treats that as the user waking the Deck. SteamOS's own inactivity timer then puts the Deck back to sleep, which is why the README recommends a short timer.
+  - 1 cycle came back from the suspend phase without hibernating, so the Deck stayed awake. v2.3 found the cause: the timer woke the Deck slightly early (see "early timer wake" above).
   - Steam crashed once (`steamclient.so` segfault) at resume while Wi-Fi was reloading, and restarted itself.
 
-### v2.2 (code review fixes, not yet run on a device)
+### v2.3 (LCD, 2026-12-04)
+
+Installed over v2.1 with `install --yes`; all checks OK.
+
+- `test sth 60`: hibernated through systemd's own timer and resumed. Wi-Fi reloaded on the first try.
+- The first `test sth 60` attempt hit the early timer wake (0.67 s early) and stayed awake. This is the cause of the "skipped hibernation" seen in the v2.1 runs. Fixed by the early-wake retry.
+- `simulate_staged=1` with a 60 s delay: stayed in S3 for 137 s and the drop-in was removed after resume.
+- `simulate_early_wake=1`, woken by hand at 46 s: hook logged the early wake, hibernated 6 s later, resumed cleanly.
+
+### v2.2 (code review fixes)
 
 - `make_swap` refuses to continue if `swapoff` fails or swapped-out memory would not fit in RAM. Before this, a failed `swapoff` let it delete the old swapfile while its blocks were still in use, then write 20 GiB more, which could fill `/home`.
 - The sleep hook always exits 0, and the unit uses `ExecStart=-`. If `pre` failed, for example because the log couldn't be written, systemd skipped `post`, so Wi-Fi stayed unloaded.
@@ -77,7 +95,9 @@ Results go to `/var/log/deck-hibernate-stress.log`. That log records the mode, t
 
 ## Open risks (from review)
 
-- **Pending A/B update:** if an update is staged and the Deck hibernates before rebooting, resume may boot the other slot, which has a different kernel. The likely outcome is a cold boot. The README tells users to restart first. A guard check comparing the current slot with the next one would be better.
+- **Pending A/B update:** handled in v2.3 by comparing the current and next slot before each sleep. Only tested with `simulate_staged`, not with a real staged update.
+- **Early-wake retry window:** a person pressing power within 3 s of the hibernate delay on battery gets hibernated instead of woken. They press power again.
+- **Long delays:** with `HibernateDelaySec` longer than `SuspendEstimationSec` (1 h), systemd also wakes hourly to check the battery. Those wakes can hit the same 1 s rounding, and the retry only looks at the hibernate delay.
 - **OLED:** Valve's ath11k reload may be gated on plain `hibernate`, like its boot-counter reset, so OLED Wi-Fi may break after s-t-h. This is untested.
 - **Wi-Fi reload happens after user space thaws,** so Steam briefly runs without Wi-Fi. This may explain the `steamclient.so` crash.
 - **Testing gaps:**

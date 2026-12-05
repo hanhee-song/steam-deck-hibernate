@@ -1,180 +1,79 @@
-# Steam Deck: sleep, then hibernate
+# Steam Deck hibernation
 
-A Steam Deck in sleep mode loses a few percent of battery every hour. Leave it in a bag for two days and it can be empty.
+Put your Deck to sleep, and if you don't pick it back up within 10 minutes, it hibernates: it saves everything and switches itself off. A hibernated Deck uses almost no battery, so it's still charged days later. Press power and you're back in your game.
 
-This script makes the Deck **sleep normally, then fully hibernate after 10 minutes**. Hibernation saves your game to storage and turns the Deck off, so it uses almost no battery. Press the power button and you are back where you left off.
-
-- It only hibernates **on battery**. While charging, the Deck sleeps like it always has.
-- It works on **SteamOS 3.9 or newer**.
-- It was tested on a Steam Deck **LCD**. The OLED should work, but nobody has tested it there yet.
-- One command turns it off again and puts everything back.
-
-## What you need
-
-- About **25 GB of free storage** on the Deck's internal drive (the saved game state goes into a 20 GB file).
-- About 10 minutes.
-- Optional: a USB or Bluetooth keyboard makes typing easier. The on-screen keyboard works too.
+- Only on battery. On the charger it sleeps like it always has.
+- Waking from hibernation takes about 20 seconds instead of being instant.
+- Needs SteamOS 3.9 or newer and about 25 GB of free space.
+- Tested on the LCD Deck. It should work on the OLED, but that hasn't been tested.
+- One command removes it.
 
 ## Install
 
-### 1. Switch to Desktop Mode
+You'll type two commands in Desktop Mode. It takes about 10 minutes.
 
-Press the **STEAM** button, choose **Power**, then **Switch to Desktop**.
+1. **Switch to Desktop Mode.** Press the STEAM button, then Power, then Switch to Desktop.
 
-### 2. Open the terminal
+2. **Open Konsole.** Click the Deck icon in the bottom-left corner, then System, then Konsole. Press STEAM + X if you need the on-screen keyboard.
 
-Click the application launcher in the bottom-left corner (like a Start menu). Go to **System** and open **Konsole**. A black window with a text prompt appears.
+3. **Set a password,** if you've never done this before. Type `passwd`, press Enter, and type a new password twice. Nothing shows on screen while you type it; that's normal. You'll need this password in the next step.
 
-To bring up the on-screen keyboard at any time, press **STEAM + X**.
+4. **Download and install.** Type or paste these two lines, pressing Enter after each. To paste in Konsole, use Ctrl+Shift+V.
 
-### 3. Set a password (skip if you already have one)
+   ```
+   curl -LO https://raw.githubusercontent.com/hanhee-song/steam-deck-hibernate/main/deck-hibernate.sh
+   ```
 
-The install needs administrator access, and that needs a password. A new Deck has none.
+   ```
+   sudo bash deck-hibernate.sh install
+   ```
 
-Type this and press Enter:
+   Enter your password, then type `y` when it asks to proceed. It takes a minute or two and ends with **Installed.**
 
-```
-passwd
-```
+5. **Go back to Game Mode** with the Return to Gaming Mode icon on the desktop.
 
-Type a new password and press Enter, then type it again and press Enter. **Nothing appears on screen while you type the password.** That is normal. Remember this password.
+That's it. Sleep the Deck the way you normally do.
 
-### 4. Download and run the installer
+## Using it
 
-Type (or copy and paste) these two lines, pressing Enter after each one. To paste into Konsole, use **Ctrl+Shift+V**.
+Nothing changes until the Deck has been asleep for 10 minutes on battery. After that, the next time you press power:
 
-```
-curl -LO https://raw.githubusercontent.com/hanhee-song/steam-deck-hibernate/main/deck-hibernate.sh
-```
+- Press it once and wait. The screen stays black for about 20 seconds, then your game is back.
+- If you press power right after putting the Deck to sleep, it may ignore you for up to 30 seconds while it saves. Wait and press again.
+- Wi-Fi takes a few seconds to reconnect.
 
-```
-sudo bash deck-hibernate.sh install
-```
+Sleep from Game Mode. In Desktop Mode the Deck sometimes goes straight back to sleep when you wake it; if that happens, press power again.
 
-1. Type your password when it asks, then press Enter.
-2. It shows a summary and asks `Proceed? [y/N]`. Type `y` and press Enter.
-3. Wait. Creating the 20 GB file takes a minute or two and shows a progress counter.
-4. You should see a list of `OK` lines and **Installed.** at the end.
+**After a SteamOS update:** if the Deck asks to restart, restart it. Until you do, it sleeps without hibernating, because waking from hibernation into a half-installed update could lose your game.
 
-If you see `FAIL` or `ERROR` instead, see [Problems](#problems).
+## Settings and removal
 
-### 5. Go back to Game Mode
+Run these in Konsole:
 
-Double-click **Return to Gaming Mode** on the desktop.
-
-### 6. Recommended: shorten the automatic sleep timer
-
-In Game Mode, open **Settings → Display** and set the automatic sleep time **on battery** to a few minutes. This covers the rare case where the Deck wakes up and doesn't go back into hibernation by itself.
-
-That's it. Sleep the Deck the way you always do (power button, or Steam menu → Power → Sleep).
-
-## What to expect
-
-| What you do | What happens |
+| To | Run |
 |---|---|
-| Sleep the Deck, wake it within 10 minutes | Same as before: instant wake. |
-| Sleep the Deck for longer than 10 minutes | It hibernates. The screen is already dark, so you won't notice anything. |
-| Press power after it hibernated | The Deck takes **about 20–30 seconds** to come back, then your game is where you left it. |
-| Sleep while plugged in | Normal sleep. It never hibernates while charging. |
+| Check that everything's working | `sudo /etc/deck-hibernate/deck-hibernate.sh status` |
+| Hibernate after 30 minutes instead of 10 | `sudo /etc/deck-hibernate/deck-hibernate.sh install --delay 30min` |
+| Turn hibernation off for now | `sudo /etc/deck-hibernate/deck-hibernate.sh pause` |
+| Turn it back on | `sudo /etc/deck-hibernate/deck-hibernate.sh unpause` |
+| Remove it completely and get the 20 GB back | `sudo /etc/deck-hibernate/deck-hibernate.sh uninstall` |
 
-A few things to know:
+## If something goes wrong
 
-- **Press the power button once, briefly**, to wake from hibernation. If nothing happens, wait 30 seconds and press again. Right after the screen goes dark, the Deck may still be saving, and it ignores the button until it's done.
-- **Use Game Mode for sleeping.** In Desktop Mode the Deck sometimes goes straight back to sleep right after you wake it. Just press power again.
-- Wi-Fi reconnects a few seconds after waking.
-- Very rarely, Steam restarts itself right after waking (seen once in testing). Save your game before putting the Deck away for a long time, like you would with any device.
+**The download fails.** Check the Deck is online, and copy and paste the address instead of typing it.
 
-## Check that it works
+**It says the password is wrong.** It wants the password you made with `passwd`, not your Steam password.
 
-Optional. This puts the Deck to sleep and makes it hibernate after 60 seconds instead of 10 minutes.
+**Not enough space.** Uninstall a game, or install with a smaller file: `sudo bash deck-hibernate.sh install --swap-gib 16`.
 
-1. **Unplug the charger.**
-2. In Konsole (Desktop Mode), run:
-   ```
-   sudo /etc/deck-hibernate/deck-hibernate.sh test sth 60
-   ```
-3. Type `y`. The screen turns off.
-4. Wait **2 minutes**, then press the power button once.
-5. After it wakes, run:
-   ```
-   sudo /etc/deck-hibernate/deck-hibernate.sh status
-   ```
-   Under **Recent sleeps**, the last line should end with `hibernate`.
+**The screen stays black after pressing power.** Wait 30 seconds and press once more. If that doesn't work, hold power for 12 seconds to force it off, then turn it on again. You'll lose unsaved progress in the game you had open, but nothing else.
 
-## Everyday commands
+**Anything else.** Run `sudo /etc/deck-hibernate/deck-hibernate.sh diagnose`. It saves a report in your home folder. [Open an issue](https://github.com/hanhee-song/steam-deck-hibernate/issues) and attach it.
 
-Run these in Konsole. They all start with `sudo /etc/deck-hibernate/deck-hibernate.sh`:
+## Is it safe?
 
-| Add this at the end | What it does |
-|---|---|
-| `status` | Shows if everything is OK, and how much battery each sleep used. |
-| `pause` | Turns hibernation off (normal sleep only) until you run `unpause`. Stays off after restarts. |
-| `unpause` | Turns hibernation back on. |
-| `install --delay 30min` | Changes the 10-minute wait to 30 minutes (any value like `5min`, `1h` works). |
-| `uninstall` | Removes everything and restores the Deck's original settings. Frees the 20 GB. |
-| `diagnose` | Writes a report file in your home folder that you can share when asking for help. |
+SteamOS already includes hibernation; Valve just leaves it switched off on the Deck. This turns it back on and fixes the problems that come up when you do. It doesn't touch the bootloader or SteamOS's system files, and it checks itself every time the Deck starts. If anything looks wrong, for example after an update, it falls back to normal sleep until you run the installer again.
 
-For example, to check status:
+You're still changing system settings, so use it at your own risk. `uninstall` puts everything back the way it was.
 
-```
-sudo /etc/deck-hibernate/deck-hibernate.sh status
-```
-
-## After a SteamOS update
-
-When SteamOS asks you to restart to finish an update, **restart before you put the Deck to sleep**. Waking from hibernation into a half-applied update can fail and start the Deck fresh, losing the game you had open.
-
-Updates usually keep the setup. To be sure, run `status` after an update. If any line says `FAIL`, run the install again:
-
-```
-sudo /etc/deck-hibernate/deck-hibernate.sh install
-```
-
-If hibernation can't work safely after an update, the script notices when the Deck starts and quietly falls back to normal sleep. You never lose your game to a failed resume; you just lose the battery savings until you reinstall.
-
-## Uninstall
-
-```
-sudo /etc/deck-hibernate/deck-hibernate.sh uninstall
-```
-
-Type `y` when asked. This removes everything the script added and gives back the 20 GB of storage.
-
-## Problems
-
-**`curl: command not found` or the download fails.** Check that the Deck is online (Wi-Fi icon in the bottom-right corner) and that you typed the address exactly. Copying and pasting is easiest.
-
-**`sudo: a password is required` or the password is refused.** Do step 3 again. The password is the one you set with `passwd`, not your Steam password.
-
-**`not enough space on /home`.** Free up storage (uninstall a game), or use a smaller file: `sudo bash deck-hibernate.sh install --swap-gib 16`.
-
-**`needs SteamOS 3.9+`.** Update SteamOS first: Settings → System → Check for updates.
-
-**The screen stays black after pressing power.** Wait 30 seconds and press once more. If it still doesn't come on, hold the power button for 12 seconds to force it off, then press it again to start normally. Your game will restart from its last save. Then run `diagnose` and open an issue (see below).
-
-**Something else.** Run:
-
-```
-sudo /etc/deck-hibernate/deck-hibernate.sh diagnose
-```
-
-It creates a file named `deck-hibernate-report-<date>.txt` in your home folder. Open an [issue on GitHub](https://github.com/hanhee-song/steam-deck-hibernate/issues) and attach that file.
-
-## How it works
-
-SteamOS 3.9 already contains everything hibernation needs, but Valve switches it off on the Steam Deck. This script switches it back on and fixes the problems found while testing:
-
-- Turns on SteamOS's own "suspend, then hibernate" mode and sets it to 10 minutes. No bootloader changes.
-- Makes the swap file big enough to hold the Deck's memory (20 GB).
-- Resets SteamOS's boot counter after each hibernation. Without this, the Deck shows a boot-failure screen after 4–5 resumes.
-- Restarts the LCD model's Wi-Fi around each sleep. Without this, Wi-Fi dies after hibernating and a later sleep can freeze the Deck.
-- Repairs Bluetooth if it doesn't come back after waking.
-- Checks the setup every time the Deck starts and falls back to normal sleep if anything is wrong.
-
-Technical details, test results and known issues are in [dev/NOTES.md](dev/NOTES.md).
-
-Based on [nazar256's Steam Deck hibernation guide](https://github.com/nazar256/publications/blob/main/guides/steam-deck-hibernation.md).
-
-## Disclaimer
-
-This changes system settings on your Deck. It was written carefully and tested, but use it at your own risk. `uninstall` puts the original settings back.
+Technical details are in [dev/NOTES.md](dev/NOTES.md). Based on [nazar256's hibernation guide](https://github.com/nazar256/publications/blob/main/guides/steam-deck-hibernation.md).

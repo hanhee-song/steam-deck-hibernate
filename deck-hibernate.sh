@@ -18,10 +18,15 @@
 #
 # v2.2: review fixes - safe swap resize, hook can never fail (which skipped the Wi-Fi reload),
 #       boot counter reset first after resume, timeouts on driver/service calls.
+# v2.3: if a SteamOS update is staged (next boot = other A/B slot), sleep without hibernating:
+#       resuming an image into a different OS slot would cold boot.
+#       Fix skipped hibernations: the RTC alarm has 1-second resolution, so the timer wake can come
+#       up to 1 s early; systemd-sleep then thinks a person woke the Deck and stays awake. The hook
+#       spots a wake within seconds of the hibernate delay (on battery) and hibernates itself.
 
 set -uo pipefail
 
-VERSION="2.2.0"
+VERSION="2.3.0"
 CONF_DIR=/etc/deck-hibernate
 STATE_FILE=$CONF_DIR/state
 SELF_COPY=$CONF_DIR/deck-hibernate.sh
@@ -37,6 +42,8 @@ VALVE_DISABLE_UNIT=jupiter-hibernate-disable.service
 # "zzz-" sorts after Valve's "zz-holo-..." so our values win.
 SLEEP_DROPIN=/etc/systemd/sleep.conf.d/zzz-deck-hibernate.conf
 TEST_DROPIN=/run/systemd/sleep.conf.d/zzzz-deck-hibernate-test.conf
+# Written by the sleep hook for one sleep when an update is staged; sorts after TEST_DROPIN so it wins.
+STAGED_DROPIN=/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-staged.conf
 SUSPEND_DROPIN=/etc/systemd/system/systemd-suspend.service.d/50-deck-hibernate.conf
 GUARD_DROPIN=/run/systemd/system/systemd-suspend.service.d/99-deck-hibernate-guard.conf
 PAUSE_DROPIN=/etc/systemd/system/systemd-suspend.service.d/90-deck-hibernate-pause.conf
@@ -70,6 +77,15 @@ swap_active() { awk 'NR>1 {print $1}' /proc/swaps | grep -qx "$SWAPFILE"; }
 mem_gib()     { awk '/^MemTotal/ {printf "%d", ($2/1048576)+0.999}' /proc/meminfo; }
 logind_can()  { busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager "Can$1" 2>/dev/null | awk '{gsub(/"/,"",$2); print $2}'; }
 bootconf_get(){ holo-bootconf config --get boot-attempts 2>/dev/null || steamos-bootconf config --get boot-attempts 2>/dev/null || echo "?"; }
+# Prints "A->B" and returns 0 if the next boot will use a different OS slot than this one
+# (an update is staged and waiting for a restart). state key simulate_staged=1 forces it, for testing.
+staged_update() {
+  local cur next
+  cur=$(timeout 5 steamos-bootconf this-image 2>/dev/null); next=$(timeout 5 steamos-bootconf selected-image 2>/dev/null)
+  [[ $(state_get simulate_staged) == 1 ]] && { echo "${cur:-?}->simulated"; return 0; }
+  [[ -n $cur && -n $next && $cur != "$next" ]] || return 1
+  echo "$cur->$next"
+}
 initramfs_img() { ls /boot/initramfs-*.img 2>/dev/null | grep -v fallback | head -n1; }
 battery_read() {
   local b; b=$(ls -d /sys/class/power_supply/BAT* 2>/dev/null | head -n1)
@@ -106,6 +122,9 @@ check_config() {
 
   [[ -w /sys/firmware/efi/efivars ]] || findmnt -no OPTIONS /sys/firmware/efi/efivars 2>/dev/null | grep -q '^rw' \
     && ok "efivars writable (HibernateLocation)" || fail "efivars not writable - boot could not find the image"
+  local st; if [[ $EUID -eq 0 ]] && st=$(staged_update); then
+    wrn "SteamOS update waiting for a restart ($st): sleep will not hibernate until you restart"
+  fi
   [[ -e /sys/class/rtc/rtc0/wakealarm ]] && ok "RTC wake alarm available" || fail "no RTC wakealarm"
 
   if [[ $EUID -eq 0 ]] && command -v lsinitcpio >/dev/null; then
@@ -186,6 +205,14 @@ wifi_post() {
   modprobe "$m" 2>/dev/null; log "hook wifi STILL DOWN after reload of $m"
 }
 
+# Effective HibernateDelaySec in whole seconds (0 if unknown). Read before TEST_DROPIN is removed.
+hibernate_delay_secs() {
+  local v us; v=$(systemd-analyze cat-config systemd/sleep.conf 2>/dev/null | sed -n 's/^HibernateDelaySec=//p' | tail -n1)
+  [[ -n $v ]] || { echo 0; return; }
+  us=$(systemd-analyze timespan "$v" 2>/dev/null | sed -n 's/.*s: *\([0-9]\+\)$/\1/p' | head -n1)
+  [[ $us =~ ^[0-9]+$ ]] && echo $(( us / 1000000 )) || echo 0
+}
+
 reset_boot_counter() {
   local before after
   before=$(bootconf_get)
@@ -201,6 +228,14 @@ cmd_hook() {
       date +%s > "$RUN_DIR/pre-epoch"
       if timeout 3 bluetoothctl show 2>/dev/null | grep -q 'Powered: yes'; then echo 1; else echo 0; fi > "$RUN_DIR/bt-was-on"
       log "pre epoch=$(date +%s) $(battery_read) guard=$(cat "$RUN_DIR/guard-state" 2>/dev/null || echo ?)"
+      local st
+      if st=$(staged_update); then
+        # systemd-sleep reads sleep.conf after this hook, so this applies to the sleep starting now.
+        # Still wakes every SuspendEstimationSec and hibernates only if the battery is nearly empty.
+        mkdir -p "$(dirname "$STAGED_DROPIN")"
+        printf '# deck-hibernate: update staged (%s) - no timed hibernation this sleep\n[Sleep]\nHibernateDelaySec=30d\n' "$st" > "$STAGED_DROPIN"
+        log "hook update staged ($st) - this sleep will not hibernate"
+      fi
       wifi_pre
       ;;
     post)
@@ -214,9 +249,24 @@ cmd_hook() {
       else mode=unknown; fi
       log "post epoch=$(date +%s) $(battery_read) mode=$mode slept=$(( $(date +%s) - pre ))s"
       [[ $mode == suspend ]] || reset_boot_counter
+      # Early RTC wake: systemd woke for the hibernate timer but treated it as a user wake.
+      local d slept retry=0 win=0
+      slept=$(( $(date +%s) - pre )); d=$(hibernate_delay_secs)
+      (( d > 0 && slept >= d - 3 && slept <= d + 3 )) && win=1
+      [[ $(state_get simulate_early_wake) == 1 ]] && win=1   # testing: treat any wake as an early timer wake
+      if [[ $mode == suspend ]] && (( win )) \
+         && grep -q "returned from sleep operation 'suspend-then-hibernate'" <<<"$j" \
+         && grep -q Discharging /sys/class/power_supply/BAT*/status 2>/dev/null \
+         && [[ ! -f $STAGED_DROPIN && ! -f $PAUSE_DROPIN && ! -f $GUARD_DROPIN ]]; then
+        retry=1; log "hook early timer wake (slept ${slept}s, delay ${d}s) - systemd skipped hibernation, hibernating now"
+      fi
       [[ -f $TEST_DROPIN ]] && { rm -f "$TEST_DROPIN"; log "hook removed test delay drop-in"; }
+      rm -f "$STAGED_DROPIN"
       wifi_post
       bt_fix
+      # Queue it outside this hook: we are inside the sleep transaction that is still finishing.
+      (( retry )) && systemd-run --quiet --collect --on-active=3 --unit="deck-hibernate-retry-$(date +%s)" \
+        systemctl hibernate --check-inhibitors=no >/dev/null 2>&1
       ;;
     *) die "usage: _hook pre|post" ;;
   esac
@@ -354,7 +404,7 @@ cmd_uninstall() {
   (( keep_swap )) || say "Swapfile shrinks back to ${orig} GiB (--keep-swap to keep it)."
   confirm "Proceed?" || die "aborted"
   systemctl disable deck-hibernate-sleephook.service deck-hibernate-guard.service >/dev/null 2>&1
-  rm -f "$HOOK_UNIT" "$GUARD_UNIT" "$SLEEP_DROPIN" "$SUSPEND_DROPIN" "$PAUSE_DROPIN" "$GUARD_DROPIN" "$TEST_DROPIN"
+  rm -f "$HOOK_UNIT" "$GUARD_UNIT" "$SLEEP_DROPIN" "$SUSPEND_DROPIN" "$PAUSE_DROPIN" "$GUARD_DROPIN" "$TEST_DROPIN" "$STAGED_DROPIN"
   rmdir --ignore-fail-on-non-empty "$(dirname "$SUSPEND_DROPIN")" 2>/dev/null
   systemctl unmask "$VALVE_DISABLE_UNIT" >/dev/null 2>&1
   systemctl daemon-reload
@@ -461,6 +511,7 @@ cmd_test() {
   [[ -f $GUARD_DROPIN ]] && die "guard fell back to plain suspend this boot - run status"
   [[ -f $PAUSE_DROPIN ]] && die "paused - run: sudo $0 unpause"
   check_config >/dev/null || die "checks failing - run: sudo $0 status"
+  local st; st=$(staged_update) && die "a SteamOS update is waiting ($st) - restart the Deck first, then test"
   case ${1:-} in
     hibernate)
       say "Hibernating NOW. Press POWER to resume."; confirm "Hibernate now?" || exit 0
