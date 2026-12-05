@@ -2,7 +2,7 @@
 
 Put your Deck to sleep, and if you don't pick it back up within 10 minutes, it hibernates: it saves everything and switches itself off. A hibernated Deck uses almost no battery, so it's still charged days later. Press power and you're back in your game.
 
-- Only on battery. On the charger it sleeps like it always has.
+- Only on battery. On the charger it sleeps like it always has. If it went to sleep on the charger, unplugging it doesn't start the timer: wake it and put it to sleep again.
 - Waking from hibernation takes about 20 seconds instead of being instant.
 - Needs SteamOS 3.9 or newer and about 25 GB of free space.
 - Tested on the LCD Deck. It should work on the OLED, but that hasn't been tested.
