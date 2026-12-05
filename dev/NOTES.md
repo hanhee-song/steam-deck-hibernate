@@ -108,6 +108,6 @@ Installed over v2.1 with `install --yes`; all checks OK.
 
 ## Known issues
 
-- **Desktop Mode:** KDE PowerDevil requests a suspend about 0.2 s after resume, so the wake press can put the Deck straight back to sleep. This did not happen in Game Mode.
+- **Idle timers after a remote test:** SteamOS sets KDE (Desktop Mode, `/etc/xdg/powerdevilrc`) to turn the screen off after 60 s and suspend after 300 s idle on battery; Steam (Game Mode) suspends after its own battery timer. A sleep started over SSH resets none of them, so after resume the screen goes dark or the Deck sleeps again at once. The v2.0 "Desktop Mode re-sleeps 0.2 s after wake" was this. A Desktop Mode `test sth 60` started right after touching the screen stayed awake (v2.3, and it also caught a real early timer wake).
 - **Power button ignored while saving:** while the image is being written, about 30 s after the screen goes dark, the power button does nothing.
 - **Upstream changes:** Valve may enable hibernation on Jupiter, rename files, or change the initramfs. Check `systemd-analyze cat-config systemd/sleep.conf` and `systemctl cat jupiter-hibernate-disable.service` after major updates.

@@ -41,8 +41,7 @@ Nothing changes until the Deck has been asleep for 10 minutes on battery. After 
 - Press it once and wait. The screen stays black for about 20 seconds, then your game is back.
 - If you press power right after putting the Deck to sleep, it may ignore you for up to 30 seconds while it saves. Wait and press again.
 - Wi-Fi takes a few seconds to reconnect.
-
-Sleep from Game Mode. In Desktop Mode the Deck sometimes goes straight back to sleep when you wake it; if that happens, press power again.
+- A paired Bluetooth controller or keyboard can wake the Deck too, so switch it off before packing the Deck in a bag.
 
 **After a SteamOS update:** if the Deck asks to restart, restart it. Until you do, it sleeps without hibernating, because waking from hibernation into a half-installed update could lose your game.
 
