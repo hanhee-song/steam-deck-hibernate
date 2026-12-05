@@ -1,4 +1,4 @@
-# Stop Steam Deck battery drain in sleep mode (hibernate)
+# Stop Steam Deck battery drain in sleep mode with hibernation
 
 Makes the Steam Deck hibernate after it's been asleep on battery for 10 minutes. Normal sleep drains the battery over a day or two; hibernation saves your session to storage and powers off, so the battery barely moves. When you press power it resumes where you left off, game included.
 
