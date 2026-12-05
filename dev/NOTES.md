@@ -18,7 +18,7 @@ SteamOS 3.9 ships suspend-then-hibernate (`/usr/lib/systemd/sleep.conf.d/steamos
   - repairs Bluetooth (rebinds `hci_uart_qca` on OLED, restarts `btusb` and bluetoothd on LCD) if it was on before sleep and is off after.
   - **staged update:** before sleep, compares `steamos-bootconf this-image` with `selected-image`. If they differ, an update is waiting for a restart, and resuming a hibernation image into the other OS slot would cold boot. It then writes `/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-notimer.conf` (`HibernateDelaySec=30d`, `SuspendEstimationSec=30d`) for this one sleep. systemd-sleep reads sleep.conf after the hook runs, so it applies straight away. `post` removes it. `status` shows a WARN line while an update is staged.
   - **on the charger (v2.4):** writes the same no-timer drop-in, so a sleep that starts on AC is plain sleep, like stock SteamOS. Without it, the timer wakes the Deck, systemd sees AC and re-suspends at once, and the charger renegotiating about 3 s later (IRQ 28, `AC Adapter status changed` in vpower) wakes it for good. Trade-off: unplugging a Deck that went to sleep on the charger doesn't make it hibernate.
-  - **charger plugged in during sleep (v2.4):** systemd re-arms the timer and re-suspends on every timer wake while on AC. If the charger wakes it within 20 s of such a re-suspend, `post` queues `systemctl suspend` after 10 s; that sleep starts on AC, so it has no timer.
+  - **charger plugged in during sleep (v2.4):** systemd re-arms the timer and re-suspends on every timer wake while on AC. If the charger wakes it within 8 s of such a re-suspend (kernel suspend entry to suspend exit), `post` queues `systemctl suspend` after 10 s; that sleep starts on AC, so it has no timer.
   - **early timer wake:** the RTC alarm has 1-second resolution and the kernel rounds the wake time down, so the hibernate timer can wake the Deck up to 1 s early. systemd-sleep then checks its own timer, finds it hasn't expired, assumes a person woke the Deck and stays awake. Seen on the test Deck: entered S3 at 22:11:56.26 with a 60 s delay, woke at 22:12:55.59. `post` treats a `suspend-then-hibernate` wake within 3 s of the delay, on battery, as this case and queues `systemctl hibernate` with `systemd-run --on-active=3`, outside the sleep transaction that is still finishing.
 - `pause` writes `90-deck-hibernate-pause.conf` (plain suspend), which persists until `unpause`.
 
@@ -82,6 +82,13 @@ Installed over v2.1 with `install --yes`; all checks OK.
 - The first `test sth 60` attempt hit the early timer wake (0.67 s early) and stayed awake. This is the cause of the "skipped hibernation" seen in the v2.1 runs. Fixed by the early-wake retry.
 - `simulate_staged=1` with a 60 s delay: stayed in S3 for 137 s and the drop-in was removed after resume.
 - `simulate_early_wake=1`, woken by hand at 46 s: hook logged the early wake, hibernated 6 s later, resumed cleanly.
+
+### v2.4.1 (LCD, 2026-12-04)
+
+- Re-running `install` keeps the earlier `--delay` and swap size (stored in the state file) instead of resetting them to 10min / 20 GiB. Checked: install with `--delay 30min`, then plain `install` kept 30min.
+- Charger re-sleep now measures kernel suspend entry -> suspend exit (< 8 s) instead of entry -> hook time (< 20 s). Replayed against the two real charger wakes from the v2.3 tests: both 3 s. A power press after a timer check is now only mistaken for it inside that 8 s window.
+- `/sys/power/pm_wakeup_irq` is empty on the LCD (S3 wakes go through ACPI firmware), so the wake source can't be read directly; both the early-wake retry and the charger re-sleep stay timing-based.
+- One sleep on the charger with v2.4.1: plain sleep, no re-sleep, drop-in cleaned up.
 
 ### v2.4 charger tests (LCD, 2026-12-04)
 

@@ -28,7 +28,7 @@
 
 set -uo pipefail
 
-VERSION="2.4.0"
+VERSION="2.4.1"
 CONF_DIR=/etc/deck-hibernate
 STATE_FILE=$CONF_DIR/state
 SELF_COPY=$CONF_DIR/deck-hibernate.sh
@@ -257,7 +257,7 @@ cmd_hook() {
       log "post epoch=$(date +%s) $(battery_read) mode=$mode slept=$(( $(date +%s) - pre ))s"
       [[ $mode == suspend ]] || reset_boot_counter
       # Early RTC wake: systemd woke for the hibernate timer but treated it as a user wake.
-      local d slept retry=0 resleep=0 win=0 last
+      local d slept retry=0 resleep=0 win=0
       slept=$(( $(date +%s) - pre )); d=$(hibernate_delay_secs)
       (( d > 0 && slept >= d - 3 && slept <= d + 3 )) && win=1
       [[ $(state_get simulate_early_wake) == 1 ]] && win=1   # testing: treat any wake as an early timer wake
@@ -269,11 +269,15 @@ cmd_hook() {
       fi
       # Charger plugged in during sleep: the timer woke the Deck, systemd saw AC and re-suspended,
       # then the charger renegotiating woke it again seconds later. Sleep again once it has settled;
-      # that sleep starts on AC, so it gets no timer.
-      last=$(journalctl -k --since "@$pre" -o short-unix 2>/dev/null | grep 'PM: suspend entry (deep)' | tail -n1 | cut -d. -f1)
+      # that sleep starts on AC, so it gets no timer. The charger wake came ~3 s after the re-suspend;
+      # 8 s keeps a power-button press after a timer check from being mistaken for it.
+      local k entry wake
+      k=$(journalctl -k --since "@$pre" -o short-unix 2>/dev/null)
+      entry=$(grep 'PM: suspend entry (deep)' <<<"$k" | tail -n1 | cut -d. -f1)
+      wake=$(grep 'PM: suspend exit' <<<"$k" | tail -n1 | cut -d. -f1)
       if [[ $mode == suspend && $retry == 0 && -z $(cat "$RUN_DIR/notimer" 2>/dev/null) ]] && on_ac \
          && (( $(grep -c "Performing sleep operation 'suspend'" <<<"$j") >= 2 )) \
-         && [[ $last =~ ^[0-9]+$ ]] && (( $(date +%s) - last < 20 )); then
+         && [[ $entry =~ ^[0-9]+$ && $wake =~ ^[0-9]+$ ]] && (( wake >= entry && wake - entry < 8 )); then
         resleep=1; log "hook woken by the charger right after the timer check - sleeping again in 10s"
       fi
       [[ -f $TEST_DROPIN ]] && { rm -f "$TEST_DROPIN"; log "hook removed test delay drop-in"; }
@@ -374,7 +378,12 @@ EOF
 
 cmd_install() {
   need_root install
-  local gib=$DEFAULT_SWAP_GIB delay=$DEFAULT_DELAY
+  # Re-running the installer (update, or after the guard fell back) keeps earlier choices.
+  local gib delay
+  gib=$(state_get swap_gib)
+  [[ -z $gib && -n $(state_get installed_version) ]] && swap_active && gib=$(swap_gib)   # installed before 2.4.1
+  [[ $gib =~ ^[0-9]+$ ]] || gib=$DEFAULT_SWAP_GIB
+  delay=$(state_get delay); [[ -n $delay ]] || delay=$DEFAULT_DELAY
   while [[ $# -gt 0 ]]; do
     case $1 in --swap-gib) gib=$2; shift 2;; --delay) delay=$2; shift 2;; -y|--yes) ASSUME_YES=1; shift;; *) die "unknown option $1";; esac
   done
@@ -390,7 +399,7 @@ cmd_install() {
 
   mkdir -p "$CONF_DIR"; touch "$LOG"
   [[ -n $(state_get orig_swap_gib) ]] || state_set orig_swap_gib "$cur"
-  state_set delay "$delay"; state_set installed_version "$VERSION"
+  state_set delay "$delay"; state_set swap_gib "$gib"; state_set installed_version "$VERSION"
 
   [[ -L $GUIDE_SYMLINK ]] && { info "Removing guide's symlink $GUIDE_SYMLINK"; rm -f "$GUIDE_SYMLINK"; }
   grep -q 'resume_offset=' /etc/default/grub 2>/dev/null && warn "/etc/default/grub has resume params from the guide; not needed anymore (harmless if they match)"
