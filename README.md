@@ -34,6 +34,7 @@ Use sleep the same way as before.
 
 ## What to expect
 
+- 10 minutes after you put it to sleep, the Deck wakes itself up for a few seconds (the screen may turn on), then hibernates and powers off. This is normal. Leave it alone and it'll finish on its own.
 - After a hibernation, the screen stays black for about 20 seconds after you press power. Press once and wait.
 - If you press power while it's still saving (right after it went to sleep), it can take up to 30 seconds to respond.
 - Wi-Fi takes a few seconds to come back.
