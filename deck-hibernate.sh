@@ -23,10 +23,12 @@
 #       Fix skipped hibernations: the RTC alarm has 1-second resolution, so the timer wake can come
 #       up to 1 s early; systemd-sleep then thinks a person woke the Deck and stays awake. The hook
 #       spots a wake within seconds of the hibernate delay (on battery) and hibernates itself.
+# v2.4: on the charger: no timer wake at all (like stock SteamOS). A timer wake on AC makes systemd
+#       re-suspend at once, and the charger renegotiating ~3 s later wakes the Deck for good.
 
 set -uo pipefail
 
-VERSION="2.3.0"
+VERSION="2.4.0"
 CONF_DIR=/etc/deck-hibernate
 STATE_FILE=$CONF_DIR/state
 SELF_COPY=$CONF_DIR/deck-hibernate.sh
@@ -42,8 +44,9 @@ VALVE_DISABLE_UNIT=jupiter-hibernate-disable.service
 # "zzz-" sorts after Valve's "zz-holo-..." so our values win.
 SLEEP_DROPIN=/etc/systemd/sleep.conf.d/zzz-deck-hibernate.conf
 TEST_DROPIN=/run/systemd/sleep.conf.d/zzzz-deck-hibernate-test.conf
-# Written by the sleep hook for one sleep when an update is staged; sorts after TEST_DROPIN so it wins.
-STAGED_DROPIN=/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-staged.conf
+# Written by the sleep hook for one sleep (update staged, or on the charger) so systemd sets no
+# timer wake; sorts after TEST_DROPIN so it wins.
+NOTIMER_DROPIN=/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-notimer.conf
 SUSPEND_DROPIN=/etc/systemd/system/systemd-suspend.service.d/50-deck-hibernate.conf
 GUARD_DROPIN=/run/systemd/system/systemd-suspend.service.d/99-deck-hibernate-guard.conf
 PAUSE_DROPIN=/etc/systemd/system/systemd-suspend.service.d/90-deck-hibernate-pause.conf
@@ -76,6 +79,7 @@ swap_gib()    { [[ -f $SWAPFILE ]] && echo $(( $(stat -c %s "$SWAPFILE") / 10737
 swap_active() { awk 'NR>1 {print $1}' /proc/swaps | grep -qx "$SWAPFILE"; }
 mem_gib()     { awk '/^MemTotal/ {printf "%d", ($2/1048576)+0.999}' /proc/meminfo; }
 logind_can()  { busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager "Can$1" 2>/dev/null | awk '{gsub(/"/,"",$2); print $2}'; }
+on_ac() { grep -qx 1 /sys/class/power_supply/{AC,ACAD,ADP1}*/online 2>/dev/null; }
 bootconf_get(){ holo-bootconf config --get boot-attempts 2>/dev/null || steamos-bootconf config --get boot-attempts 2>/dev/null || echo "?"; }
 # Prints "A->B" and returns 0 if the next boot will use a different OS slot than this one
 # (an update is staged and waiting for a restart). state key simulate_staged=1 forces it, for testing.
@@ -228,13 +232,16 @@ cmd_hook() {
       date +%s > "$RUN_DIR/pre-epoch"
       if timeout 3 bluetoothctl show 2>/dev/null | grep -q 'Powered: yes'; then echo 1; else echo 0; fi > "$RUN_DIR/bt-was-on"
       log "pre epoch=$(date +%s) $(battery_read) guard=$(cat "$RUN_DIR/guard-state" 2>/dev/null || echo ?)"
-      local st
-      if st=$(staged_update); then
-        # systemd-sleep reads sleep.conf after this hook, so this applies to the sleep starting now.
-        # Still wakes every SuspendEstimationSec and hibernates only if the battery is nearly empty.
-        mkdir -p "$(dirname "$STAGED_DROPIN")"
-        printf '# deck-hibernate: update staged (%s) - no timed hibernation this sleep\n[Sleep]\nHibernateDelaySec=30d\n' "$st" > "$STAGED_DROPIN"
-        log "hook update staged ($st) - this sleep will not hibernate"
+      # systemd-sleep reads sleep.conf after this hook, so a drop-in written here applies to the
+      # sleep starting now. No timer at all: plain sleep until someone presses power.
+      local st why=
+      if st=$(staged_update); then why="update staged ($st)"
+      elif on_ac; then why="on the charger"; fi
+      if [[ -n $why ]]; then
+        mkdir -p "$(dirname "$NOTIMER_DROPIN")"
+        printf '# deck-hibernate: %s - no timer this sleep\n[Sleep]\nHibernateDelaySec=30d\nSuspendEstimationSec=30d\n' "$why" > "$NOTIMER_DROPIN"
+        log "hook $why - plain sleep, no hibernation timer"
+        echo 1 > "$RUN_DIR/notimer"
       fi
       wifi_pre
       ;;
@@ -250,23 +257,34 @@ cmd_hook() {
       log "post epoch=$(date +%s) $(battery_read) mode=$mode slept=$(( $(date +%s) - pre ))s"
       [[ $mode == suspend ]] || reset_boot_counter
       # Early RTC wake: systemd woke for the hibernate timer but treated it as a user wake.
-      local d slept retry=0 win=0
+      local d slept retry=0 resleep=0 win=0 last
       slept=$(( $(date +%s) - pre )); d=$(hibernate_delay_secs)
       (( d > 0 && slept >= d - 3 && slept <= d + 3 )) && win=1
       [[ $(state_get simulate_early_wake) == 1 ]] && win=1   # testing: treat any wake as an early timer wake
       if [[ $mode == suspend ]] && (( win )) \
          && grep -q "returned from sleep operation 'suspend-then-hibernate'" <<<"$j" \
          && grep -q Discharging /sys/class/power_supply/BAT*/status 2>/dev/null \
-         && [[ ! -f $STAGED_DROPIN && ! -f $PAUSE_DROPIN && ! -f $GUARD_DROPIN ]]; then
+         && [[ ! -f $NOTIMER_DROPIN && ! -f $PAUSE_DROPIN && ! -f $GUARD_DROPIN ]]; then
         retry=1; log "hook early timer wake (slept ${slept}s, delay ${d}s) - systemd skipped hibernation, hibernating now"
       fi
+      # Charger plugged in during sleep: the timer woke the Deck, systemd saw AC and re-suspended,
+      # then the charger renegotiating woke it again seconds later. Sleep again once it has settled;
+      # that sleep starts on AC, so it gets no timer.
+      last=$(journalctl -k --since "@$pre" -o short-unix 2>/dev/null | grep 'PM: suspend entry (deep)' | tail -n1 | cut -d. -f1)
+      if [[ $mode == suspend && $retry == 0 && -z $(cat "$RUN_DIR/notimer" 2>/dev/null) ]] && on_ac \
+         && (( $(grep -c "Performing sleep operation 'suspend'" <<<"$j") >= 2 )) \
+         && [[ $last =~ ^[0-9]+$ ]] && (( $(date +%s) - last < 20 )); then
+        resleep=1; log "hook woken by the charger right after the timer check - sleeping again in 10s"
+      fi
       [[ -f $TEST_DROPIN ]] && { rm -f "$TEST_DROPIN"; log "hook removed test delay drop-in"; }
-      rm -f "$STAGED_DROPIN"
+      rm -f "$NOTIMER_DROPIN" "$RUN_DIR/notimer"
       wifi_post
       bt_fix
       # Queue it outside this hook: we are inside the sleep transaction that is still finishing.
       (( retry )) && systemd-run --quiet --collect --on-active=3 --unit="deck-hibernate-retry-$(date +%s)" \
         systemctl hibernate --check-inhibitors=no >/dev/null 2>&1
+      (( resleep )) && systemd-run --quiet --collect --on-active=10 --unit="deck-hibernate-resleep-$(date +%s)" \
+        systemctl suspend --check-inhibitors=no >/dev/null 2>&1
       ;;
     *) die "usage: _hook pre|post" ;;
   esac
@@ -404,7 +422,7 @@ cmd_uninstall() {
   (( keep_swap )) || say "Swapfile shrinks back to ${orig} GiB (--keep-swap to keep it)."
   confirm "Proceed?" || die "aborted"
   systemctl disable deck-hibernate-sleephook.service deck-hibernate-guard.service >/dev/null 2>&1
-  rm -f "$HOOK_UNIT" "$GUARD_UNIT" "$SLEEP_DROPIN" "$SUSPEND_DROPIN" "$PAUSE_DROPIN" "$GUARD_DROPIN" "$TEST_DROPIN" "$STAGED_DROPIN"
+  rm -f "$HOOK_UNIT" "$GUARD_UNIT" "$SLEEP_DROPIN" "$SUSPEND_DROPIN" "$PAUSE_DROPIN" "$GUARD_DROPIN" "$TEST_DROPIN" "$NOTIMER_DROPIN"
   rmdir --ignore-fail-on-non-empty "$(dirname "$SUSPEND_DROPIN")" 2>/dev/null
   systemctl unmask "$VALVE_DISABLE_UNIT" >/dev/null 2>&1
   systemctl daemon-reload

@@ -16,7 +16,9 @@ SteamOS 3.9 ships suspend-then-hibernate (`/usr/lib/systemd/sleep.conf.d/steamos
   - resets `boot-attempts` with `holo-bootconf` after every non-suspend resume. Each resume from S4 counts as a boot attempt (observed 0 → 1). Valve's `hibernate-post.sh` resets it only for plain `hibernate`, so with s-t-h the counter climbed until the boot-failure menu appeared.
   - unloads `rtw88_8822ce` (LCD Wi-Fi) before sleep and reloads it after, retrying once. Without this, Wi-Fi failed after S4 (`mac power on failed`) and the next deep S3 suspend hung. Override the module with `wifi_module=<name|none>` in `/etc/deck-hibernate/state`. OLED (`ath11k`) is left to Valve's own reload logic.
   - repairs Bluetooth (rebinds `hci_uart_qca` on OLED, restarts `btusb` and bluetoothd on LCD) if it was on before sleep and is off after.
-  - **staged update:** before sleep, compares `steamos-bootconf this-image` with `selected-image`. If they differ, an update is waiting for a restart, and resuming a hibernation image into the other OS slot would cold boot. It then writes `/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-staged.conf` (`HibernateDelaySec=30d`) for this one sleep. systemd-sleep reads sleep.conf after the hook runs, so it applies straight away. `post` removes it. `status` shows a WARN line while an update is staged.
+  - **staged update:** before sleep, compares `steamos-bootconf this-image` with `selected-image`. If they differ, an update is waiting for a restart, and resuming a hibernation image into the other OS slot would cold boot. It then writes `/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-notimer.conf` (`HibernateDelaySec=30d`, `SuspendEstimationSec=30d`) for this one sleep. systemd-sleep reads sleep.conf after the hook runs, so it applies straight away. `post` removes it. `status` shows a WARN line while an update is staged.
+  - **on the charger (v2.4):** writes the same no-timer drop-in, so a sleep that starts on AC is plain sleep, like stock SteamOS. Without it, the timer wakes the Deck, systemd sees AC and re-suspends at once, and the charger renegotiating about 3 s later (IRQ 28, `AC Adapter status changed` in vpower) wakes it for good. Trade-off: unplugging a Deck that went to sleep on the charger doesn't make it hibernate.
+  - **charger plugged in during sleep (v2.4):** systemd re-arms the timer and re-suspends on every timer wake while on AC. If the charger wakes it within 20 s of such a re-suspend, `post` queues `systemctl suspend` after 10 s; that sleep starts on AC, so it has no timer.
   - **early timer wake:** the RTC alarm has 1-second resolution and the kernel rounds the wake time down, so the hibernate timer can wake the Deck up to 1 s early. systemd-sleep then checks its own timer, finds it hasn't expired, assumes a person woke the Deck and stays awake. Seen on the test Deck: entered S3 at 22:11:56.26 with a 60 s delay, woke at 22:12:55.59. `post` treats a `suspend-then-hibernate` wake within 3 s of the delay, on battery, as this case and queues `systemctl hibernate` with `systemd-run --on-active=3`, outside the sleep transaction that is still finishing.
 - `pause` writes `90-deck-hibernate-pause.conf` (plain suspend), which persists until `unpause`.
 
@@ -80,6 +82,13 @@ Installed over v2.1 with `install --yes`; all checks OK.
 - The first `test sth 60` attempt hit the early timer wake (0.67 s early) and stayed awake. This is the cause of the "skipped hibernation" seen in the v2.1 runs. Fixed by the early-wake retry.
 - `simulate_staged=1` with a 60 s delay: stayed in S3 for 137 s and the drop-in was removed after resume.
 - `simulate_early_wake=1`, woken by hand at 46 s: hook logged the early wake, hibernated 6 s later, resumed cleanly.
+
+### v2.4 charger tests (LCD, 2026-12-04)
+
+- Asleep on AC with v2.3: at the 60 s timer systemd re-suspended, then the charger woke the Deck 3 s later and it stayed awake. Happened twice, also with the paired keyboard's `WakeAllowed` set to false.
+- v2.4, asleep on AC the whole time: no timer, stayed asleep 124 s until power was pressed.
+- v2.4, unplugged during sleep: hibernated (through the early-wake retry).
+- v2.4, plugged in during sleep: re-suspended at each 60 s timer and stayed asleep until power was pressed. The battery showed `Full`, and the charger didn't wake it this time, so the 10 s re-sleep path has not run on a device yet.
 
 ### v2.2 (code review fixes)
 
