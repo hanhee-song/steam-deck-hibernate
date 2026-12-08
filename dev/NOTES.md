@@ -15,10 +15,11 @@ SteamOS 3.9 ships suspend-then-hibernate (`/usr/lib/systemd/sleep.conf.d/steamos
   - logs battery state and the sleep mode to `/var/log/deck-hibernate.log`.
   - resets `boot-attempts` with `holo-bootconf` after every non-suspend resume. Each resume from S4 counts as a boot attempt (observed 0 → 1). Valve's `hibernate-post.sh` resets it only for plain `hibernate`, so with s-t-h the counter climbed until the boot-failure menu appeared.
   - unloads `rtw88_8822ce` (LCD Wi-Fi) before sleep and reloads it after, retrying once. Without this, Wi-Fi failed after S4 (`mac power on failed`) and the next deep S3 suspend hung. Override the module with `wifi_module=<name|none>` in `/etc/deck-hibernate/state`. OLED (`ath11k`) is left to Valve's own reload logic.
+  - **speaker amps (v2.5, LCD only):** after a resume from hibernation, rebinds the two CS35L41 amps (`/sys/bus/spi/drivers/cs35l41`) and restarts WirePlumber for logged-in users. The amps lose power in S4, but the driver resumes them as if they were in their own low-power state: `Wake failed, re-enter hibernate: -42`, `runtime_status` = `error`, every playback open fails with `ASoC error (-22)`, and WirePlumber turns the card off, so only `auto_null` is left once Bluetooth headphones go away. Turn off with `amp_fix=0` in the state file.
   - repairs Bluetooth (rebinds `hci_uart_qca` on OLED, restarts `btusb` and bluetoothd on LCD) if it was on before sleep and is off after.
   - **staged update:** before sleep, compares `steamos-bootconf this-image` with `selected-image`. If they differ, an update is waiting for a restart, and resuming a hibernation image into the other OS slot would cold boot. It then writes `/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-notimer.conf` (`HibernateDelaySec=30d`, `SuspendEstimationSec=30d`) for this one sleep. systemd-sleep reads sleep.conf after the hook runs, so it applies straight away. `post` removes it. `status` shows a WARN line while an update is staged.
-  - **on the charger (v2.4):** writes the same no-timer drop-in, so a sleep that starts on AC is plain sleep, like stock SteamOS. Without it, the timer wakes the Deck, systemd sees AC and re-suspends at once, and the charger renegotiating about 3 s later (IRQ 28, `AC Adapter status changed` in vpower) wakes it for good. Trade-off: unplugging a Deck that went to sleep on the charger doesn't make it hibernate.
-  - **charger plugged in during sleep (v2.4):** systemd re-arms the timer and re-suspends on every timer wake while on AC. If the charger wakes it within 8 s of such a re-suspend (kernel suspend entry to suspend exit), `post` queues `systemctl suspend` after 10 s; that sleep starts on AC, so it has no timer.
+  - **on the charger (v2.5):** writes the same no-timer drop-in, because systemd's timer is useless on AC: at the timer wake systemd sees AC and re-suspends, and the charger renegotiating about 3 s later (IRQ 28, `AC Adapter status changed` in vpower) wakes it for good. Instead `pre` arms the RTC itself (`/sys/class/rtc/rtc0/wakealarm`, `+<delay>`) and notes it in `/run/deck-hibernate/acalarm`. systemd-sleep treats that wake as a user wake and returns; `post` sees a wake within 3 s of the alarm and queues `systemctl hibernate` (plain hibernate doesn't check AC). v2.4 left these sleeps timerless, and unplugging doesn't wake a sleeping Deck, so a Deck that went to sleep on the charger and was unplugged later drained for days (57% to 42% over 44 h on the test Deck).
+  - **charger plugged in during sleep (v2.4):** systemd re-arms the timer and re-suspends on every timer wake while on AC. If the charger wakes it within 8 s of such a re-suspend (kernel suspend entry to suspend exit), `post` queues `systemctl suspend` after 10 s; that sleep starts on AC, so it gets the charger alarm.
   - **early timer wake:** the RTC alarm has 1-second resolution and the kernel rounds the wake time down, so the hibernate timer can wake the Deck up to 1 s early. systemd-sleep then checks its own timer, finds it hasn't expired, assumes a person woke the Deck and stays awake. Seen on the test Deck: entered S3 at 22:11:56.26 with a 60 s delay, woke at 22:12:55.59. `post` treats a `suspend-then-hibernate` wake within 3 s of the delay, on battery, as this case and queues `systemctl hibernate` with `systemd-run --on-active=3`, outside the sleep transaction that is still finishing.
 - `pause` writes `90-deck-hibernate-pause.conf` (plain suspend), which persists until `unpause`.
 
@@ -83,6 +84,12 @@ Installed over v2.1 with `install --yes`; all checks OK.
 - `simulate_staged=1` with a 60 s delay: stayed in S3 for 137 s and the drop-in was removed after resume.
 - `simulate_early_wake=1`, woken by hand at 46 s: hook logged the early wake, hibernated 6 s later, resumed cleanly.
 
+### v2.5 (LCD, 2026-12-07)
+
+- Found from real use: a sleep that started on the charger (v2.4, no timer) stayed in S3 for 44 h after being unplugged. The journal shows no wake at the unplug; vpower only noticed after resume.
+- Found from real use: speakers silent since the first S4 on 2026-12-04 (`Wake failed` on both amps); hidden by Bluetooth headphones until they were off. Rebinding the amps by hand plus a WirePlumber restart brought the speakers back.
+- `test sth 60` on the charger: own alarm woke it at 60 s, `post` hibernated, resumed cleanly 70 s later. The amps were rebound automatically (`runtime_status` active) and the speaker sink was back.
+
 ### v2.4.1 (LCD, 2026-12-04)
 
 - Re-running `install` keeps the earlier `--delay` and swap size (stored in the state file) instead of resetting them to 10min / 20 GiB. Checked: install with `--delay 30min`, then plain `install` kept 30min.
@@ -118,7 +125,7 @@ Installed over v2.1 with `install --yes`; all checks OK.
 - **Wi-Fi reload happens after user space thaws,** so Steam briefly runs without Wi-Fi. This may explain the `steamclient.so` crash.
 - **Testing gaps:**
   - `stress-test.sh` turns off Bluetooth USB wake, which differs from real use.
-  - No test plugs or unplugs the charger during the suspend phase.
+  - Unplugging during a charger sleep was not retested with v2.5; the alarm doesn't depend on AC, so it should behave the same.
   - The longest run had no more than 5 hibernations in a row.
   - Nothing covers a full disk.
 

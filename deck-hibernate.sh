@@ -25,10 +25,14 @@
 #       spots a wake within seconds of the hibernate delay (on battery) and hibernates itself.
 # v2.4: on the charger: no timer wake at all (like stock SteamOS). A timer wake on AC makes systemd
 #       re-suspend at once, and the charger renegotiating ~3 s later wakes the Deck for good.
+# v2.5: on the charger: hibernate too. systemd won't (see v2.4), and unplugging doesn't wake a
+#       sleeping Deck, so a sleep that started on the charger drained forever once unplugged. The
+#       hook sets its own RTC alarm and hibernates itself when it fires.
+#       LCD speaker amps (CS35L41) don't come back from hibernation -> rebind them after resume.
 
 set -uo pipefail
 
-VERSION="2.4.1"
+VERSION="2.5.0"
 CONF_DIR=/etc/deck-hibernate
 STATE_FILE=$CONF_DIR/state
 SELF_COPY=$CONF_DIR/deck-hibernate.sh
@@ -182,6 +186,25 @@ bt_fix() {
   timeout 5 bluetoothctl show 2>/dev/null | grep -q 'Powered: yes' && log "hook bluetooth repaired" || log "hook bluetooth STILL DOWN"
 }
 
+# LCD speaker amps (2x Cirrus CS35L41 on SPI) lose power in hibernation, but the driver resumes
+# them as if they were still in their own low-power state: "Wake failed, re-enter hibernate: -42",
+# then every playback fails and WirePlumber turns the speaker card off (auto_null). Rebinding the
+# driver re-probes them and reloads their firmware; WirePlumber then has to rescan the card.
+# Only on Jupiter (the only model tested). state key amp_fix=0 turns it off.
+amp_fix() {
+  [[ $(cat /sys/class/dmi/id/board_name 2>/dev/null) == Jupiter && $(state_get amp_fix) != 0 ]] || return 0
+  local drv=/sys/bus/spi/drivers/cs35l41 devs d u
+  devs=$(ls "$drv" 2>/dev/null | grep '^spi-'); [[ -n $devs ]] || return 0
+  for d in $devs; do echo "$d" > "$drv/unbind" 2>/dev/null; done
+  sleep 1
+  for d in $devs; do echo "$d" > "$drv/bind" 2>/dev/null; done
+  sleep 2
+  for u in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $1}'); do
+    timeout 10 runuser -u "$(id -nu "$u")" -- env XDG_RUNTIME_DIR="/run/user/$u" systemctl --user restart wireplumber 2>/dev/null
+  done
+  log "hook speaker amps rebound ($(for d in $devs; do printf '%s=%s ' "$d" "$(cat /sys/bus/spi/devices/$d/power/runtime_status 2>/dev/null)"; done))"
+}
+
 # Wi-Fi driver to unload across sleep. LCD: Realtek rtw88 (breaks after hibernation).
 # OLED: Valve already handles ath11k via /home/deck/.force-ath11k-reload, so we leave it alone.
 wifi_module() {
@@ -233,15 +256,28 @@ cmd_hook() {
       if timeout 3 bluetoothctl show 2>/dev/null | grep -q 'Powered: yes'; then echo 1; else echo 0; fi > "$RUN_DIR/bt-was-on"
       log "pre epoch=$(date +%s) $(battery_read) guard=$(cat "$RUN_DIR/guard-state" 2>/dev/null || echo ?)"
       # systemd-sleep reads sleep.conf after this hook, so a drop-in written here applies to the
-      # sleep starting now. No timer at all: plain sleep until someone presses power.
-      local st why=
+      # sleep starting now. It turns off systemd's timer for this sleep.
+      local st why= d
+      d=$(hibernate_delay_secs)   # before NOTIMER_DROPIN exists
+      rm -f "$RUN_DIR/acalarm"
       if st=$(staged_update); then why="update staged ($st)"
       elif on_ac; then why="on the charger"; fi
       if [[ -n $why ]]; then
         mkdir -p "$(dirname "$NOTIMER_DROPIN")"
-        printf '# deck-hibernate: %s - no timer this sleep\n[Sleep]\nHibernateDelaySec=30d\nSuspendEstimationSec=30d\n' "$why" > "$NOTIMER_DROPIN"
-        log "hook $why - plain sleep, no hibernation timer"
+        printf '# deck-hibernate: %s - no systemd timer this sleep\n[Sleep]\nHibernateDelaySec=30d\nSuspendEstimationSec=30d\n' "$why" > "$NOTIMER_DROPIN"
         echo 1 > "$RUN_DIR/notimer"
+        # v2.5, on the charger: systemd never hibernates on AC (it re-suspends at its timer, and the
+        # charger then wakes the Deck), and unplugging doesn't wake a sleeping Deck. So set our own
+        # RTC alarm instead; systemd treats that wake as a user wake and returns, and post hibernates.
+        # Skipped for the hibernation that post queued itself: no alarm needed there.
+        if [[ $why == "on the charger" ]] && (( d > 0 )) && [[ ! -f $PAUSE_DROPIN && ! -f $GUARD_DROPIN ]] \
+           && ! rm "$RUN_DIR/hibernating" 2>/dev/null \
+           && echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null && echo "+$d" > /sys/class/rtc/rtc0/wakealarm 2>/dev/null; then
+          echo "$d" > "$RUN_DIR/acalarm"
+          log "hook $why - own wake alarm in ${d}s, hibernating then"
+        else
+          log "hook $why - plain sleep, no hibernation timer"
+        fi
       fi
       wifi_pre
       ;;
@@ -267,9 +303,19 @@ cmd_hook() {
          && [[ ! -f $NOTIMER_DROPIN && ! -f $PAUSE_DROPIN && ! -f $GUARD_DROPIN ]]; then
         retry=1; log "hook early timer wake (slept ${slept}s, delay ${d}s) - systemd skipped hibernation, hibernating now"
       fi
+      # Our own alarm from a sleep that started on the charger (see pre). Hibernate whether or not
+      # it's still plugged in. A wake well before the alarm is a person; leave it awake.
+      local acd; acd=$(cat "$RUN_DIR/acalarm" 2>/dev/null); rm -f "$RUN_DIR/acalarm"
+      if [[ $acd =~ ^[0-9]+$ ]]; then
+        echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null
+        if [[ $mode == suspend && $retry == 0 ]] && (( slept >= acd - 3 && slept <= acd + 3 )) \
+           && [[ ! -f $PAUSE_DROPIN && ! -f $GUARD_DROPIN ]]; then
+          retry=1; log "hook charger-sleep alarm (slept ${slept}s, delay ${acd}s) - hibernating now"
+        fi
+      fi
       # Charger plugged in during sleep: the timer woke the Deck, systemd saw AC and re-suspended,
       # then the charger renegotiating woke it again seconds later. Sleep again once it has settled;
-      # that sleep starts on AC, so it gets no timer. The charger wake came ~3 s after the re-suspend;
+      # that sleep starts on AC, so it gets the charger alarm from pre. The charger wake came ~3 s after the re-suspend;
       # 8 s keeps a power-button press after a timer check from being mistaken for it.
       local k entry wake
       k=$(journalctl -k --since "@$pre" -o short-unix 2>/dev/null)
@@ -283,8 +329,10 @@ cmd_hook() {
       [[ -f $TEST_DROPIN ]] && { rm -f "$TEST_DROPIN"; log "hook removed test delay drop-in"; }
       rm -f "$NOTIMER_DROPIN" "$RUN_DIR/notimer"
       wifi_post
+      [[ $mode == hibernate ]] && amp_fix
       bt_fix
       # Queue it outside this hook: we are inside the sleep transaction that is still finishing.
+      rm -f "$RUN_DIR/hibernating"; (( retry )) && touch "$RUN_DIR/hibernating"
       (( retry )) && systemd-run --quiet --collect --on-active=3 --unit="deck-hibernate-retry-$(date +%s)" \
         systemctl hibernate --check-inhibitors=no >/dev/null 2>&1
       (( resleep )) && systemd-run --quiet --collect --on-active=10 --unit="deck-hibernate-resleep-$(date +%s)" \
@@ -545,7 +593,6 @@ cmd_test() {
       log "test hibernate"; sync; systemctl hibernate ;;
     sth)
       local s=${2:-60}
-      grep -q Discharging /sys/class/power_supply/BAT*/status 2>/dev/null || warn "charger connected: with HibernateOnACPower=no it will NOT hibernate. Unplug first."
       mkdir -p "$(dirname "$TEST_DROPIN")"; printf '[Sleep]\nHibernateDelaySec=%ss\n' "$s" > "$TEST_DROPIN"
       say "Sleeping; hibernates after ${s}s. Wait ~$((s+40))s after screen off, then press POWER."
       confirm "Sleep now?" || { rm -f "$TEST_DROPIN"; exit 0; }
