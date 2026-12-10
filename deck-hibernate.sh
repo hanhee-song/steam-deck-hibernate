@@ -29,10 +29,11 @@
 #       sleeping Deck, so a sleep that started on the charger drained forever once unplugged. The
 #       hook sets its own RTC alarm and hibernates itself when it fires.
 #       LCD speaker amps (CS35L41) don't come back from hibernation -> rebind them after resume.
+# v2.5.1: don't restart WirePlumber after the amp rebind; it killed running games' audio streams.
 
 set -uo pipefail
 
-VERSION="2.5.0"
+VERSION="2.5.1"
 CONF_DIR=/etc/deck-hibernate
 STATE_FILE=$CONF_DIR/state
 SELF_COPY=$CONF_DIR/deck-hibernate.sh
@@ -189,7 +190,7 @@ bt_fix() {
 # LCD speaker amps (2x Cirrus CS35L41 on SPI) lose power in hibernation, but the driver resumes
 # them as if they were still in their own low-power state: "Wake failed, re-enter hibernate: -42",
 # then every playback fails and WirePlumber turns the speaker card off (auto_null). Rebinding the
-# driver re-probes them and reloads their firmware; WirePlumber then has to rescan the card.
+# driver re-probes them and reloads their firmware; the card comes back as a new device.
 # Only on Jupiter (the only model tested). state key amp_fix=0 turns it off.
 amp_fix() {
   [[ $(cat /sys/class/dmi/id/board_name 2>/dev/null) == Jupiter && $(state_get amp_fix) != 0 ]] || return 0
@@ -198,11 +199,22 @@ amp_fix() {
   for d in $devs; do echo "$d" > "$drv/unbind" 2>/dev/null; done
   sleep 1
   for d in $devs; do echo "$d" > "$drv/bind" 2>/dev/null; done
-  sleep 2
-  for u in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $1}'); do
-    timeout 10 runuser -u "$(id -nu "$u")" -- env XDG_RUNTIME_DIR="/run/user/$u" systemctl --user restart wireplumber 2>/dev/null
-  done
   log "hook speaker amps rebound ($(for d in $devs; do printf '%s=%s ' "$d" "$(cat /sys/bus/spi/devices/$d/power/runtime_status 2>/dev/null)"; done))"
+  # The rebind removes and re-adds the sound card; WirePlumber picks up the new card by itself and
+  # moves running streams onto it. Don't restart WirePlumber unless the speaker sink doesn't come
+  # back: a restart kills running game streams (Octopath Traveler stayed silent until restarted).
+  local u name i ok
+  for u in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $1}'); do
+    name=$(id -nu "$u" 2>/dev/null) || continue; ok=0
+    for i in $(seq 1 10); do
+      timeout 3 runuser -u "$name" -- env XDG_RUNTIME_DIR="/run/user/$u" pactl list short sinks 2>/dev/null \
+        | grep -q 'acp5x.*Speaker' && { ok=1; break; }
+      sleep 0.5
+    done
+    (( ok )) && continue
+    timeout 10 runuser -u "$name" -- env XDG_RUNTIME_DIR="/run/user/$u" systemctl --user restart wireplumber 2>/dev/null
+    log "hook speaker sink missing for $name after rebind - restarted WirePlumber"
+  done
 }
 
 # Wi-Fi driver to unload across sleep. LCD: Realtek rtw88 (breaks after hibernation).
