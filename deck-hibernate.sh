@@ -39,10 +39,13 @@
 #       the slow repairs and cancelled if the Deck sleeps again first; no stale marker that skipped the
 #       next alarm; memory check bypassed for hibernate too; hibernation from the Desktop Mode menu
 #       gets the guard and staged-update checks; failed hibernations logged; install checks.
+# v2.7: charger plug-in wake: sleep again unless a button press or touch follows within 30 s.
+# v2.7: if another suspend (Steam, ~1 s after an alarm wake) beats the queued hibernate, wake
+#   again in 30 s and retry, instead of sleeping a full delay.
 
 set -uo pipefail
 
-VERSION="2.6.1"
+VERSION="2.7.0"
 CONF_DIR=/etc/deck-hibernate
 STATE_FILE=$CONF_DIR/state
 SELF_COPY=$CONF_DIR/deck-hibernate.sh
@@ -72,6 +75,7 @@ GUIDE_SYMLINK=/etc/systemd/system/systemd-suspend.service
 
 DEFAULT_SWAP_GIB=20
 DEFAULT_DELAY=10min
+RESLEEP_WATCH=30   # seconds to wait for a button or touch after a charger plug-in wake
 
 # ---------------------------------------------------------------- helpers
 c_red=$'\e[31m'; c_grn=$'\e[32m'; c_yel=$'\e[33m'; c_bld=$'\e[1m'; c_off=$'\e[0m'
@@ -100,6 +104,35 @@ logind_can()  { busctl call org.freedesktop.login1 /org/freedesktop/login1 org.f
 # too), and plugging in moves ACAD whether or not that woke it, so they can't say what woke the Deck.
 wake_snapshot() { local w; for w in /sys/class/wakeup/wakeup*; do printf '%s=%s\n' "$(cat "$w/name" 2>/dev/null)" "$(cat "$w/event_count" 2>/dev/null)"; done | grep -v '=0$'; }
 on_ac() { grep -qx 1 /sys/class/power_supply/{AC,ACAD,ADP1}*/online 2>/dev/null; }
+# Wakeup count of the AC adapter (ACAD, AC or ADP1) in a wake_snapshot read from stdin.
+ac_count() { sed -nE 's/^(ACAD|AC|ADP1)=//p' | head -n1; }
+# Returns 0 if someone presses a button or touches the screen within $1 seconds.
+# Built-in controller: Steam takes its input in Game Mode, so its input devices stay silent; read its
+# raw HID state reports instead (report type 0x09; bytes 8-15 are the buttons and capacitive touches,
+# all zero when nobody touches it). Touchscreen: any EV_KEY press (BTN_TOUCH) on its input device.
+input_seen() {
+  local secs=$1 f h e n pids=() i
+  f=$(mktemp) || return 0
+  rm -f "$f"
+  for h in /sys/class/hidraw/hidraw*; do
+    grep -q '^HID_ID=0003:000028DE:00001205' "$h/device/uevent" 2>/dev/null || continue
+    ( timeout "$secs" od -An -v -tx1 -w64 "/dev/${h##*/}" 2>/dev/null \
+        | awk '$3=="09" && ($9 $10 $11 $12 $13 $14 $15 $16) != "0000000000000000" {hit=1; exit} END {exit !hit}' && touch "$f" ) &
+    pids+=($!)
+  done
+  for e in /sys/class/input/event*; do
+    n=$(cat "$e/device/name" 2>/dev/null)
+    [[ $n == FTS3528* && $n != *UNKNOWN ]] || continue
+    ( timeout "$secs" od -An -v -tu2 -w24 "/dev/input/${e##*/}" 2>/dev/null \
+        | awk '$9==1 && $11==1 {hit=1; exit} END {exit !hit}' && touch "$f" ) &
+    pids+=($!)
+  done
+  (( ${#pids[@]} )) || { log "hook no controller or touchscreen found to watch"; return 0; }
+  for (( i = 0; i < secs * 4; i++ )); do [[ -e $f ]] && break; sleep 0.25; done
+  kill "${pids[@]}" 2>/dev/null
+  [[ -e $f ]] && { rm -f "$f"; return 0; }
+  return 1
+}
 bootconf_get(){ holo-bootconf config --get boot-attempts 2>/dev/null || steamos-bootconf config --get boot-attempts 2>/dev/null || echo "?"; }
 # Prints "A->B" and returns 0 if the next boot will use a different OS slot than this one
 # (an update is staged and waiting for a restart). state key simulate_staged=1 forces it, for testing.
@@ -280,9 +313,9 @@ reset_boot_counter() {
 # True if the sleep starting now is a hibernation (queued by post, `test hibernate`, or the Desktop
 # Mode menu) rather than a suspend. Its job is already queued while sleep.target runs the hook.
 hibernate_job() { timeout 5 systemctl list-jobs --no-legend 2>/dev/null | grep -qE 'systemd-(hibernate|hybrid-sleep)\.service'; }
-# Cancel a hibernation that post queued but that hasn't run yet (the Deck went to sleep again
+# Cancel a hibernation or re-sleep that post queued but that hasn't run yet (the Deck went to sleep again
 # first, e.g. Steam's idle timer): it would otherwise fire right after the next wake.
-cancel_queued() { systemctl stop --no-block 'deck-hibernate-retry-*' >/dev/null 2>&1; }
+cancel_queued() { systemctl stop --no-block 'deck-hibernate-retry-*' 'deck-hibernate-resleep-*' >/dev/null 2>&1; }
 # Queue `systemctl $3` after $2 s, outside the sleep transaction that is still finishing: it waits
 # until this hook's post has ended (or been killed), so slow Wi-Fi/Bluetooth repairs can't drop it.
 queue_sleep() { # $1 name, $2 delay s, $3 verb
@@ -309,6 +342,12 @@ cmd_hook() {
       d=$(hibernate_delay_secs)   # before NOTIMER_DROPIN exists
       rm -f "$RUN_DIR/alarm"
       if hibernate_job; then hib=1; else cancel_queued; fi
+      # An alarm wake queued a hibernate but something else (Steam re-suspends ~1 s after a wake it
+      # didn't see a person cause) got its suspend in first, and cancel_queued just dropped ours. Wake
+      # again soon and retry, rather than after a full delay. Up to 5 times, then back to normal.
+      local due=0 due_at=0; read -r due due_at < "$RUN_DIR/hib-due" 2>/dev/null; rm -f "$RUN_DIR/hib-due"
+      [[ $due =~ ^[0-9]+$ && $due_at =~ ^[0-9]+$ ]] && (( $(date +%s) - due_at < 120 )) || due=0
+      if (( ! hib && due > 0 && due <= 5 && d > 0 )); then d=30; echo "$due" > "$RUN_DIR/hib-pending"; fi
       st=$(staged_update) && why="update staged ($st)"
       # A hibernation started some other way (Desktop Mode menu, systemctl hibernate) gets the same
       # safety checks as ours: refuse it, and the Deck stays awake.
@@ -325,7 +364,8 @@ cmd_hook() {
       elif (( d <= 0 )); then log "hook could not read the hibernate delay - no alarm, this sleep won't hibernate"
       elif echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null && echo "+$d" > /sys/class/rtc/rtc0/wakealarm 2>/dev/null; then
         echo $(( $(date +%s) + d )) > "$RUN_DIR/alarm"   # absolute: pre's own run time doesn't count
-        log "hook wake alarm in ${d}s ($(on_ac && echo charger || echo battery)), hibernating then"
+        if [[ -f $RUN_DIR/hib-pending ]]; then log "hook hibernation was pre-empted by another sleep (try $(cat "$RUN_DIR/hib-pending")) - wake alarm in ${d}s to retry"
+        else log "hook wake alarm in ${d}s ($(on_ac && echo charger || echo battery)), hibernating then"; fi
       else log "hook could not set the RTC wake alarm - this sleep won't hibernate"; fi
       wifi_pre
       ;;
@@ -344,7 +384,8 @@ cmd_hook() {
       [[ $mode == suspend ]] || reset_boot_counter
       # Our own alarm (see pre) fired: hibernate, plugged in or not. systemd took the wake for a
       # person and returned. A wake before the alarm is a person; leave it awake.
-      local slept retry=0 at
+      local slept retry=0 at tries
+      tries=$(cat "$RUN_DIR/hib-pending" 2>/dev/null); rm -f "$RUN_DIR/hib-pending"
       slept=$(( now - pre ))
       at=$(cat "$RUN_DIR/alarm" 2>/dev/null); rm -f "$RUN_DIR/alarm"
       if [[ $at =~ ^[0-9]+$ ]]; then
@@ -357,13 +398,25 @@ cmd_hook() {
           retry=1; log "hook wake alarm (slept ${slept}s, $(on_ac && echo charger || echo battery)) - hibernating now"
         fi
       fi
-      # Plugging the charger in can also wake it; that wake looks like a power press (see wake_snapshot),
-      # so it stays awake.
-      [[ $mode == suspend ]] && log "hook wake sources moved: $(wake_snapshot | grep -vxFf "$RUN_DIR/pre-wake-all" 2>/dev/null | tr '\n' ' ')"
+      # Plugging the charger in can also wake it, and the wake counters can't tell that from a power
+      # press (see wake_snapshot). So after a wake where the charger was plugged in, watch for a button
+      # press or touch for RESLEEP_WATCH seconds; with none, sleep again (fresh alarm). Never twice in
+      # a row: the wake after such a re-sleep always stays.
+      local snap acb aca resleep=0 again=0
+      snap=$(wake_snapshot)
+      [[ $mode == suspend ]] && log "hook wake sources moved: $(grep -vxFf "$RUN_DIR/pre-wake-all" <<<"$snap" 2>/dev/null | tr '\n' ' ')"
+      acb=$(ac_count < "$RUN_DIR/pre-wake-all" 2>/dev/null); aca=$(ac_count <<<"$snap")
+      [[ -f $RUN_DIR/resleep-last ]] && { again=1; rm -f "$RUN_DIR/resleep-last"; }
+      if [[ $mode == suspend && $retry == 0 && $at =~ ^[0-9]+$ ]] && (( ${aca:-0} > ${acb:-0} )) && (( ! again )) \
+         && on_ac && [[ ! -f $PAUSE_DROPIN && ! -f $GUARD_DROPIN && $(state_get resleep) != 0 ]]; then
+        resleep=1; log "hook charger plugged in during sleep - sleeping again unless a button or the screen is touched within ${RESLEEP_WATCH}s"
+      fi
       [[ $mode == hibernate-failed ]] && log "hook hibernation FAILED (journalctl -b | grep -i hibernat)"
       [[ -f $TEST_DROPIN ]] && { rm -f "$TEST_DROPIN"; log "hook removed test delay drop-in"; }
       rm -f "$NOTIMER_DROPIN"
-      (( retry )) && queue_sleep retry 3 hibernate
+      (( retry )) && { echo "$(( ${tries:-0} + 1 )) $(date +%s)" > "$RUN_DIR/hib-due"; queue_sleep retry 3 hibernate; }
+      (( resleep )) && { systemd-run --quiet --collect --no-block --unit="deck-hibernate-resleep-$(date +%s)" "$SELF_COPY" _resleep >/dev/null 2>&1 \
+                         || log "hook could not start the re-sleep watch"; }
       wifi_post
       [[ $mode == hibernate ]] && amp_fix
       bt_fix
@@ -371,6 +424,15 @@ cmd_hook() {
     *) die "usage: _hook pre|post" ;;
   esac
   return 0   # never fail: a failed pre would make systemd skip post (Wi-Fi left unloaded)
+}
+
+# Started by post after a wake with the charger plugged in (see there).
+cmd_resleep() {
+  if input_seen "$RESLEEP_WATCH"; then log "resleep: button or touch seen - staying awake"; return 0; fi
+  [[ -f $PAUSE_DROPIN || -f $GUARD_DROPIN ]] && return 0
+  touch "$RUN_DIR/resleep-last"
+  log "resleep: no button or touch in ${RESLEEP_WATCH}s - sleeping again"
+  systemctl suspend --check-inhibitors=no
 }
 
 # ---------------------------------------------------------------- install
@@ -674,6 +736,7 @@ case ${1:-help} in
   test)      shift; cmd_test "$@" ;;
   _hook)     shift; cmd_hook "$@" ;;
   _guard)    cmd_guard ;;
+  _resleep)  cmd_resleep ;;
   help|-h|--help) usage ;;
   *) usage; exit 1 ;;
 esac
