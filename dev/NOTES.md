@@ -6,8 +6,8 @@ For people debugging or changing the script. The user guide is the [README](../R
 
 SteamOS 3.9 ships suspend-then-hibernate (`/usr/lib/systemd/sleep.conf.d/steamos-suspend-then-hibernate.conf`). On Steam Deck hardware, `jupiter-hibernate-disable.service` writes `/etc/systemd/sleep.conf.d/zz-holo-jupiter-nohibernate.conf` at every boot to turn it off. `deck-hibernate.sh install`:
 
-- masks that service, deletes its file, and writes `/etc/systemd/sleep.conf.d/zzz-deck-hibernate.conf` (`HibernateDelaySec=10min`, `HibernateOnACPower=no`). `zzz-` sorts after Valve's file, so its values win.
-- overrides `systemd-suspend.service` (`/etc/systemd/system/systemd-suspend.service.d/50-deck-hibernate.conf`) so every suspend runs `systemd-sleep suspend-then-hibernate`, with `SYSTEMD_BYPASS_HIBERNATION_MEMORY_CHECK=1`.
+- masks that service, deletes its file, and writes `/etc/systemd/sleep.conf.d/zzz-deck-hibernate.conf` (`HibernateDelaySec=10min`, read by the hook for its own alarm). `zzz-` sorts after Valve's file, so its values win.
+- overrides `systemd-suspend.service` (`/etc/systemd/system/systemd-suspend.service.d/50-deck-hibernate.conf`) so every suspend runs `systemd-sleep suspend-then-hibernate`, with `SYSTEMD_BYPASS_HIBERNATION_MEMORY_CHECK=1`. The same variable goes on `systemd-hibernate.service` and `systemd-logind.service` (v2.6.1): since v2.6 every hibernation is a `systemctl hibernate`, and both refuse when free swap is smaller than memory in use. logind only picks it up at the next boot.
 - grows `/home/swapfile` to 20 GiB.
 - changes no bootloader settings. The initramfs `resume` hook runs `systemd-hibernate-resume`, which finds the image through the `HibernateLocation` EFI variable that `systemd-sleep` writes.
 - installs `deck-hibernate-guard.service`. At boot it runs the checks from `status`. If any check fails, it writes `/run/systemd/system/systemd-suspend.service.d/99-deck-hibernate-guard.conf`, which makes this boot use plain suspend.
@@ -17,9 +17,10 @@ SteamOS 3.9 ships suspend-then-hibernate (`/usr/lib/systemd/sleep.conf.d/steamos
   - unloads `rtw88_8822ce` (LCD Wi-Fi) before sleep and reloads it after, retrying once. Without this, Wi-Fi failed after S4 (`mac power on failed`) and the next deep S3 suspend hung. Override the module with `wifi_module=<name|none>` in `/etc/deck-hibernate/state`. OLED (`ath11k`) is left to Valve's own reload logic.
   - **speaker amps (v2.5, LCD only):** after a resume from hibernation, rebinds the two CS35L41 amps (`/sys/bus/spi/drivers/cs35l41`). The card comes back as a new device and WirePlumber moves running streams onto it. WirePlumber is restarted only if the speaker sink hasn't appeared after 5 s (v2.5.1): a restart kills running game streams. The amps lose power in S4, but the driver resumes them as if they were in their own low-power state: `Wake failed, re-enter hibernate: -42`, `runtime_status` = `error`, every playback open fails with `ASoC error (-22)`, and WirePlumber turns the card off, so only `auto_null` is left once Bluetooth headphones go away. Turn off with `amp_fix=0` in the state file.
   - repairs Bluetooth (rebinds `hci_uart_qca` on OLED, restarts `btusb` and bluetoothd on LCD) if it was on before sleep and is off after.
-  - **staged update:** before sleep, compares `steamos-bootconf this-image` with `selected-image`. If they differ, an update is waiting for a restart, and resuming a hibernation image into the other OS slot would cold boot. It then writes `/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-notimer.conf` (`HibernateDelaySec=30d`, `SuspendEstimationSec=30d`) for this one sleep. systemd-sleep reads sleep.conf after the hook runs, so it applies straight away. `post` removes it. `status` shows a WARN line while an update is staged.
-  - **one alarm for every sleep (v2.6):** `pre` always writes the no-timer drop-in and arms the RTC itself (`/sys/class/rtc/rtc0/wakealarm`, `+<delay>`), plugged in or not, noting it in `/run/deck-hibernate/acalarm`. systemd's own s-t-h timer is never used: on AC it re-suspends at every timer wake, which made the wake sound every 10 minutes on the charger (v2.5), and its 1 s rounding caused the old early-wake retry. systemd-sleep treats the alarm wake as a user wake and returns; `post` sees a wake within 3 s of the alarm and queues `systemctl hibernate` after 3 s (plain hibernate doesn't check AC). v2.4 left charger sleeps timerless, and unplugging doesn't wake a sleeping Deck, so a Deck that went to sleep on the charger and was unplugged later drained for days (57% to 42% over 44 h on the test Deck).
-  - **charger plugged in during sleep (v2.6):** plugging in can wake the Deck. `pre` saves the power-button and charger counts from `/sys/class/wakeup/*/event_count` (`PNP0C0C`/`LNXPWRBN`, `ACAD`); `/sys/power/pm_wakeup_irq` is empty on the LCD. If after the wake the charger count rose and the button count didn't, `post` queues `systemctl suspend` after 10 s, which arms a fresh alarm. The vpower journal line can't be used: it appears about 5 s after `post` runs.
+  - **staged update:** before sleep, compares `steamos-bootconf this-image` with `selected-image`. If they differ, an update is waiting for a restart, and resuming a hibernation image into the other OS slot would cold boot. That sleep gets no alarm, so it stays a plain sleep. `status` shows a WARN line while an update is staged.
+  - **hibernation started elsewhere (v2.6.1):** `pre` spots a queued `systemd-hibernate.service` job (`systemctl list-jobs`). That sleep gets no alarm. If an update is staged or the guard fell back, `pre` adds `AllowHibernation=no` to the no-timer drop-in, so systemd-sleep refuses and the Deck stays awake. This covers Hibernate in the Desktop Mode menu, which doesn't go through `systemd-suspend.service` and so missed both checks.
+  - **one alarm for every sleep (v2.6):** `pre` always writes the no-timer drop-in and arms the RTC itself (`/sys/class/rtc/rtc0/wakealarm`, `+<delay>`), plugged in or not, noting the alarm's absolute time in `/run/deck-hibernate/alarm`. It writes `/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-notimer.conf` (`HibernateDelaySec=30d`, `SuspendEstimationSec=30d`); systemd-sleep reads sleep.conf after the hook runs, so it applies straight away, and `post` removes it. systemd's own s-t-h timer is never used: on AC it re-suspends at every timer wake, which made the wake sound every 10 minutes on the charger (v2.5), and its 1 s rounding caused the old early-wake retry. systemd-sleep treats the alarm wake as a user wake and returns; `post` treats a wake from 3 s before to 60 s after the alarm time as the alarm (v2.6.1: measured against the alarm itself, so `pre`'s own run time, up to several seconds of Bluetooth and bootconf calls, doesn't eat the margin) and queues `systemctl hibernate` (plain hibernate doesn't check AC). The queued job starts 3 s later and then waits until `post` has finished or been killed, so a slow Wi-Fi or Bluetooth repair can't drop it (v2.6.1; before, it was queued last). `pre` cancels a queued hibernate or re-sleep that hasn't run yet when the Deck goes to sleep again first (Steam's idle timer), so it can't fire after the next wake. v2.6 marked the queued hibernation with a run-file the next `pre` consumed; if logind refused the hibernation, the marker survived and silently cost the next sleep its alarm. v2.4 left charger sleeps timerless, and unplugging doesn't wake a sleeping Deck, so a Deck that went to sleep on the charger and was unplugged later drained for days (57% to 42% over 44 h on the test Deck).
+  - **charger plugged in during sleep:** plugging in can wake the Deck, and it then stays awake. v2.6 tried to put that wake back to sleep, using the wakeup counters in `/sys/class/wakeup/*/event_count` (`/sys/power/pm_wakeup_irq` is empty on the LCD): charger (`ACAD`) up, power button (`PNP0C0C`) not. v2.6.1 removed it: on the test Deck every wake moves both `PNP0C0C:00` counters (+1 and +2), an RTC alarm wake included (that one also moves `PNP0B00:00`), and plugging in moves `ACAD` even when the wake was a later power press, so the check never fired and a looser one would put a Deck to sleep that the owner had just woken. `post` still logs which counters moved (`hook wake sources moved:`).
 - `pause` writes `90-deck-hibernate-pause.conf` (plain suspend), which persists until `unpause`.
 
 ## Files
@@ -27,7 +28,7 @@ SteamOS 3.9 ships suspend-then-hibernate (`/usr/lib/systemd/sleep.conf.d/steamos
 | Path | Purpose |
 |---|---|
 | `/etc/deck-hibernate/deck-hibernate.sh` | Installed copy of the script |
-| `/etc/deck-hibernate/state` | Original swap size, delay, installed version |
+| `/etc/deck-hibernate/state` | Original swap size, swap size, delay, installed version; options `amp_fix=0`, `wifi_module=` (a module name, or `none`); test switches `simulate_*` |
 | `/var/log/deck-hibernate.log` | `pre`/`post` lines per sleep, guard results, hook actions |
 | `/run/deck-hibernate/` | Per-boot guard state and hook scratch files |
 
@@ -36,10 +37,13 @@ SteamOS 3.9 ships suspend-then-hibernate (`/usr/lib/systemd/sleep.conf.d/steamos
 A normal cycle looks like this:
 
 1. `Performing sleep operation 'suspend'`
-2. `returned from sleep operation 'suspend-then-hibernate'` (the timer woke it)
-3. `PM: Image not found (code -16)` (harmless; logged when systemd sets the resume device)
-4. `Performing sleep operation 'hibernate'`
-5. `hibernation entry`
+2. `returned from sleep operation 'suspend-then-hibernate'` (the hook's alarm woke it; systemd takes it for a person)
+3. `deck-hibernate-retry-<epoch>.service` starts and runs `systemctl hibernate` (the hook logged `hook wake alarm ... - hibernating now`)
+4. `PM: Image not found (code -16)` (harmless; logged when systemd sets the resume device)
+5. `Performing sleep operation 'hibernate'`
+6. `hibernation entry`
+
+`PM: hibernation: hibernation exit` is logged after a failed hibernation too; `post` logs `mode=hibernate-failed` and `hook hibernation FAILED` then.
 
 To see systemd-sleep's decisions, add `Environment=SYSTEMD_LOG_LEVEL=debug` to a runtime drop-in on `systemd-suspend.service`. The lines that matter are `Found at least one discharging battery and no online power sources` and `Attempting to hibernate`.
 
@@ -50,19 +54,18 @@ To see systemd-sleep's decisions, add `Environment=SYSTEMD_LOG_LEVEL=debug` to a
 Test switches in `/etc/deck-hibernate/state` (remove them afterwards):
 
 - `simulate_staged=1` makes the staged-update check fire. `test` refuses to run while it's set, so start the sleep by hand: write a 60 s `HibernateDelaySec` to the test drop-in, then `systemctl suspend`.
-- `simulate_early_wake=1` treats any suspend wake as the hibernate alarm. Press power before the alarm; the hook should hibernate a few seconds later.
+- `simulate_alarm_wake=1` treats any suspend wake as the hibernate alarm. Press power before the alarm; the hook should hibernate a few seconds later.
 
 **Steam's idle timer:** a test started over SSH doesn't reset Steam's inactivity timer, and that timer counts time spent asleep. If nobody has touched the Deck for longer than the battery sleep timer (5 min on the test Deck), Steam suspends again about 1 s after resume (`ComputeNextPowerState: active: 366 < 300` in Steam's logs). This doesn't happen when the owner sleeps the Deck through Steam. Touch the Deck before starting a test.
 
 `dev/stress-test.sh N [hibernate_after_secs] [awake_secs]` runs N cycles through the real sleep path. It takes a few extra steps:
 
 1. Copy it to the Deck.
-2. Unplug the charger.
-3. Run:
+2. Run:
    ```
    sudo systemd-run --unit=deck-stress --collect /home/deck/stress-test.sh 3
    ```
-4. Press power to resume each cycle. **The RTC alarm does not wake the LCD Deck from S4.**
+3. Press power to resume each cycle. **The RTC alarm does not wake the LCD Deck from S4.**
 
 Results go to `/var/log/deck-hibernate-stress.log`. That log records the mode, the boot counter, the Wi-Fi reload, network and Bluetooth state, spurious re-sleeps and journal errors for each cycle, plus the boot_id at start and end. An unchanged boot_id means no cold boots.
 
@@ -83,13 +86,20 @@ Installed over v2.1 with `install --yes`; all checks OK.
 - `simulate_staged=1` with a 60 s delay: stayed in S3 for 137 s and the drop-in was removed after resume.
 - `simulate_early_wake=1`, woken by hand at 46 s: hook logged the early wake, hibernated 6 s later, resumed cleanly.
 
+### v2.6.1 (LCD, 2026-12-10)
+
+- Review fixes (see the changelog in the script header). Installed over v2.6.0 with `install -y`.
+- `systemctl hibernate` with `simulate_staged=1`: `pre` saw the hibernate job, logged `refusing hibernation`, systemd-sleep refused, the Deck stayed awake.
+- `test sth 60` on battery, twice: alarm wake at 60 s and 62 s, hibernated about 4 s later through the queued unit, which waited for `post`; no alarm armed for that hibernation; resumed cleanly with the amps rebound; no `deck-hibernate-retry-*` units left.
+- Wake counters: a power press and an alarm wake both moved `PNP0C0C:00` +1 and +2; the alarm also moved `PNP0B00:00`. The charger re-sleep was removed on that evidence.
+
 ### v2.6 (LCD, 2026-12-09)
 
 - Found from real use: asleep on the charger, the Deck made the wake sound every 10 minutes (systemd's timer re-suspending on AC).
 - `test sth 60` on battery: own alarm woke it, hibernated, resumed cleanly.
 - `test sth 60`, charger plugged in right after sleep: no plug-in wake; alarm woke it at 61 s, hibernated on the charger, amps rebound on resume.
 - Plugged in, then woke it with the power button: counters button 195->198, charger 16->17, so it stayed awake as it should.
-- Not yet seen: a plug-in wake on its own being put back to sleep.
+- Not yet seen: a plug-in wake on its own being put back to sleep. (Removed in v2.6.1; see the design notes.)
 
 ### v2.5.1 (LCD, 2026-12-09)
 
@@ -126,20 +136,20 @@ Installed over v2.1 with `install --yes`; all checks OK.
 - `modprobe`, `systemctl restart bluetooth` and similar calls now have timeouts. The hook unit gets `TimeoutStartSec=30` and `TimeoutStopSec=120`.
 - The Wi-Fi module regex no longer matches `rtw88_core`.
 - Uninstall no longer creates a 1 GiB swapfile when no original size was recorded, and it still finishes if shrinking the swapfile fails.
-- `test sth` warns on any battery state other than `Discharging`.
+- `test sth` warns on any battery state other than `Discharging` (dropped in v2.5, which hibernates on the charger).
 - The `status` drop calculation handles `?` values.
 - `stress-test.sh`'s counter no longer fails on an empty log.
 
 ## Open risks (from review)
 
 - **Pending A/B update:** handled in v2.3 by comparing the current and next slot before each sleep. Only tested with `simulate_staged`, not with a real staged update.
-- **Alarm window:** a person pressing power within 3 s of the hibernate alarm gets hibernated instead of woken. They press power again.
+- **Alarm window:** a person pressing power within 3 s before the hibernate alarm (or up to 60 s after it, if the alarm somehow didn't wake the Deck) gets hibernated instead of woken. They press power again.
+- **`list-jobs` detection** of a hibernation in `pre` relies on the hibernate job being visible while `sleep.target` starts. If it ever isn't, that hibernation arms an alarm, which the LCD RTC ignores in S4, and cancels nothing that matters.
 - **OLED:** Valve's ath11k reload may be gated on plain `hibernate`, like its boot-counter reset, so OLED Wi-Fi may break after s-t-h. This is untested.
 - **Wi-Fi reload happens after user space thaws,** so Steam briefly runs without Wi-Fi. This may explain the `steamclient.so` crash.
 - **Testing gaps:**
   - `stress-test.sh` turns off Bluetooth USB wake, which differs from real use.
   - Unplugging during a charger sleep was not retested after v2.5; the alarm doesn't depend on AC, so it should behave the same.
-  - The charger plug-in re-sleep (v2.6) has not fired in a test yet.
   - The longest run had no more than 5 hibernations in a row.
   - Nothing covers a full disk.
 

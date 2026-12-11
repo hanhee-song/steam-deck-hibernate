@@ -34,10 +34,15 @@
 #       hibernates when it fires, plugged in or not. Fixes a Deck plugged in during sleep waking
 #       every 10 min all night (audible) without ever hibernating. Plugging the charger in wakes a
 #       sleeping Deck, so that wake goes straight back to sleep.
+# v2.6.1: review fixes. Charger plug-in re-sleep removed: no wake counter tells it from a power press.
+#       Also: alarm wake measured against the alarm's own time; hibernate queued before
+#       the slow repairs and cancelled if the Deck sleeps again first; no stale marker that skipped the
+#       next alarm; memory check bypassed for hibernate too; hibernation from the Desktop Mode menu
+#       gets the guard and staged-update checks; failed hibernations logged; install checks.
 
 set -uo pipefail
 
-VERSION="2.6.0"
+VERSION="2.6.1"
 CONF_DIR=/etc/deck-hibernate
 STATE_FILE=$CONF_DIR/state
 SELF_COPY=$CONF_DIR/deck-hibernate.sh
@@ -53,10 +58,12 @@ VALVE_DISABLE_UNIT=jupiter-hibernate-disable.service
 # "zzz-" sorts after Valve's "zz-holo-..." so our values win.
 SLEEP_DROPIN=/etc/systemd/sleep.conf.d/zzz-deck-hibernate.conf
 TEST_DROPIN=/run/systemd/sleep.conf.d/zzzz-deck-hibernate-test.conf
-# Written by the sleep hook for one sleep (update staged, or on the charger) so systemd sets no
-# timer wake; sorts after TEST_DROPIN so it wins.
+# Written by the sleep hook before every sleep so systemd sets no timer wake (the hook arms its
+# own alarm); sorts after TEST_DROPIN so it wins.
 NOTIMER_DROPIN=/run/systemd/sleep.conf.d/zzzzz-deck-hibernate-notimer.conf
 SUSPEND_DROPIN=/etc/systemd/system/systemd-suspend.service.d/50-deck-hibernate.conf
+HIBERNATE_DROPIN=/etc/systemd/system/systemd-hibernate.service.d/50-deck-hibernate.conf
+LOGIND_DROPIN=/etc/systemd/system/systemd-logind.service.d/50-deck-hibernate.conf
 GUARD_DROPIN=/run/systemd/system/systemd-suspend.service.d/99-deck-hibernate-guard.conf
 PAUSE_DROPIN=/etc/systemd/system/systemd-suspend.service.d/90-deck-hibernate-pause.conf
 HOOK_UNIT=/etc/systemd/system/deck-hibernate-sleephook.service
@@ -88,19 +95,10 @@ swap_gib()    { [[ -f $SWAPFILE ]] && echo $(( $(stat -c %s "$SWAPFILE") / 10737
 swap_active() { awk 'NR>1 {print $1}' /proc/swaps | grep -qx "$SWAPFILE"; }
 mem_gib()     { awk '/^MemTotal/ {printf "%d", ($2/1048576)+0.999}' /proc/meminfo; }
 logind_can()  { busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager "Can$1" 2>/dev/null | awk '{gsub(/"/,"",$2); print $2}'; }
-# Sum of wakeup event counters for wakeup sources whose name matches $1 (an ERE), e.g. the power
-# button (PNP0C0C/LNXPWRBN) or the AC adapter (ACAD). Lets post tell what woke the Deck: on the LCD
-# /sys/power/pm_wakeup_irq is empty, but these counters do move on the wake.
-wake_count() {
-  local w n=0 c
-  for w in /sys/class/wakeup/wakeup*; do
-    [[ $(cat "$w/name" 2>/dev/null) =~ $1 ]] || continue
-    c=$(cat "$w/event_count" 2>/dev/null); [[ $c =~ ^[0-9]+$ ]] && n=$(( n + c ))
-  done
-  echo "$n"
-}
-WAKE_BTN='^(PNP0C0C|LNXPWRBN)'
-WAKE_AC='^(ACAD|AC|ADP1)'
+# "name=count" for every wakeup source with a nonzero count. post logs the ones that moved, for
+# diagnosis only: on the LCD every wake moves the power button's PNP0C0C counters (an RTC alarm wake
+# too), and plugging in moves ACAD whether or not that woke it, so they can't say what woke the Deck.
+wake_snapshot() { local w; for w in /sys/class/wakeup/wakeup*; do printf '%s=%s\n' "$(cat "$w/name" 2>/dev/null)" "$(cat "$w/event_count" 2>/dev/null)"; done | grep -v '=0$'; }
 on_ac() { grep -qx 1 /sys/class/power_supply/{AC,ACAD,ADP1}*/online 2>/dev/null; }
 bootconf_get(){ holo-bootconf config --get boot-attempts 2>/dev/null || steamos-bootconf config --get boot-attempts 2>/dev/null || echo "?"; }
 # Prints "A->B" and returns 0 if the next boot will use a different OS slot than this one
@@ -141,7 +139,9 @@ check_config() {
   [[ -f $SLEEP_DROPIN ]] && ok "sleep drop-in present ($(sed -n 's/^HibernateDelaySec=//p' "$SLEEP_DROPIN"))" || fail "missing $SLEEP_DROPIN"
   [[ $(systemctl is-enabled "$VALVE_DISABLE_UNIT" 2>/dev/null) == masked ]] && ok "$VALVE_DISABLE_UNIT masked" || fail "$VALVE_DISABLE_UNIT not masked"
   [[ -f $VALVE_NOHIB ]] && wrn "$VALVE_NOHIB exists (overridden by ours, but should be gone)"
-  for f in "$SUSPEND_DROPIN" "$HOOK_UNIT" "$GUARD_UNIT"; do [[ -f $f ]] || fail "missing $f"; done
+  for f in "$SUSPEND_DROPIN" "$HIBERNATE_DROPIN" "$HOOK_UNIT" "$GUARD_UNIT"; do [[ -f $f ]] || fail "missing $f"; done
+  [[ -x $SELF_COPY ]] || fail "missing $SELF_COPY (the sleep hook) - rerun install"
+  grep -q 'resume_offset=' /proc/cmdline && wrn "kernel command line has resume_offset= (from a guide); it must match $SWAPFILE or resume cold boots. Remove it from /etc/default/grub"
 
   local cs; cs=$(logind_can SuspendThenHibernate)
   [[ $cs == yes ]] && ok "logind CanSuspendThenHibernate=yes" || fail "logind CanSuspendThenHibernate=${cs:-?}"
@@ -220,7 +220,7 @@ amp_fix() {
   # The rebind removes and re-adds the sound card; WirePlumber picks up the new card by itself and
   # moves running streams onto it. Don't restart WirePlumber unless the speaker sink doesn't come
   # back: a restart kills running game streams (Octopath Traveler stayed silent until restarted).
-  local u name i ok
+  local name i ok
   for u in $(loginctl list-users --no-legend 2>/dev/null | awk '{print $1}'); do
     name=$(id -nu "$u" 2>/dev/null) || continue; ok=0
     for i in $(seq 1 10); do
@@ -277,83 +277,96 @@ reset_boot_counter() {
   log "hook boot-attempts before=$before after=$after"
 }
 
+# True if the sleep starting now is a hibernation (queued by post, `test hibernate`, or the Desktop
+# Mode menu) rather than a suspend. Its job is already queued while sleep.target runs the hook.
+hibernate_job() { timeout 5 systemctl list-jobs --no-legend 2>/dev/null | grep -qE 'systemd-(hibernate|hybrid-sleep)\.service'; }
+# Cancel a hibernation that post queued but that hasn't run yet (the Deck went to sleep again
+# first, e.g. Steam's idle timer): it would otherwise fire right after the next wake.
+cancel_queued() { systemctl stop --no-block 'deck-hibernate-retry-*' >/dev/null 2>&1; }
+# Queue `systemctl $3` after $2 s, outside the sleep transaction that is still finishing: it waits
+# until this hook's post has ended (or been killed), so slow Wi-Fi/Bluetooth repairs can't drop it.
+queue_sleep() { # $1 name, $2 delay s, $3 verb
+  systemd-run --quiet --collect --no-block --unit="deck-hibernate-$1-$(date +%s)" /bin/bash -c \
+    "sleep $2; for i in \$(seq 1 150); do [[ \$(systemctl show -p ActiveState --value deck-hibernate-sleephook.service) == deactivating ]] || break; sleep 1; done; exec systemctl $3 --check-inhibitors=no" >/dev/null 2>&1 \
+    || log "hook could not queue $3"
+}
+
 cmd_hook() {
   mkdir -p "$RUN_DIR"
   case ${1:-} in
     pre)
       date +%s > "$RUN_DIR/pre-epoch"
-      if on_ac; then echo 1; else echo 0; fi > "$RUN_DIR/pre-ac"
-      echo "$(wake_count "$WAKE_BTN") $(wake_count "$WAKE_AC")" > "$RUN_DIR/pre-wake"
+      wake_snapshot > "$RUN_DIR/pre-wake-all"
       if timeout 3 bluetoothctl show 2>/dev/null | grep -q 'Powered: yes'; then echo 1; else echo 0; fi > "$RUN_DIR/bt-was-on"
       log "pre epoch=$(date +%s) $(battery_read) guard=$(cat "$RUN_DIR/guard-state" 2>/dev/null || echo ?)"
-      # systemd-sleep reads sleep.conf after this hook, so a drop-in written here applies to the
-      # sleep starting now. It turns off systemd's timer for this sleep.
-      local st why= d
-      d=$(hibernate_delay_secs)   # before NOTIMER_DROPIN exists
-      rm -f "$RUN_DIR/acalarm"
       # v2.6: systemd's own timer is never used. On AC it re-suspends at every timer wake instead of
       # hibernating (and wakes the Deck every HibernateDelaySec all night, each wake audible through
       # the speakers); unplugging doesn't wake a sleeping Deck; and its wake can come 1 s early and be
       # taken for a person. Instead: no systemd timer, one RTC alarm of our own, and post hibernates
       # when it fires, plugged in or not. Staged update: no alarm, plain sleep.
-      if st=$(staged_update); then why="update staged ($st)"; else why=timer; fi
-      mkdir -p "$(dirname "$NOTIMER_DROPIN")"
-      printf '# deck-hibernate: no systemd timer this sleep (%s)\n[Sleep]\nHibernateDelaySec=30d\nSuspendEstimationSec=30d\n' "$why" > "$NOTIMER_DROPIN"
-      echo 1 > "$RUN_DIR/notimer"
-      # Skipped for the hibernation that post queued itself: no alarm needed there.
-      if [[ $why == timer ]] && (( d > 0 )) && [[ ! -f $PAUSE_DROPIN && ! -f $GUARD_DROPIN ]] \
-         && ! rm "$RUN_DIR/hibernating" 2>/dev/null \
-         && echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null && echo "+$d" > /sys/class/rtc/rtc0/wakealarm 2>/dev/null; then
-        echo "$d" > "$RUN_DIR/acalarm"
-        log "hook wake alarm in ${d}s ($(on_ac && echo charger || echo battery)), hibernating then"
-      elif [[ $why != timer ]]; then
-        log "hook $why - plain sleep, no hibernation alarm"
+      # systemd-sleep reads sleep.conf after this hook, so the drop-in applies to the sleep starting now.
+      local st why= d hib=0 deny=
+      d=$(hibernate_delay_secs)   # before NOTIMER_DROPIN exists
+      rm -f "$RUN_DIR/alarm"
+      if hibernate_job; then hib=1; else cancel_queued; fi
+      st=$(staged_update) && why="update staged ($st)"
+      # A hibernation started some other way (Desktop Mode menu, systemctl hibernate) gets the same
+      # safety checks as ours: refuse it, and the Deck stays awake.
+      if (( hib )); then
+        if [[ -n $why ]]; then deny=$why; elif [[ -f $GUARD_DROPIN ]]; then deny="guard fell back to plain suspend"; fi
       fi
+      mkdir -p "$(dirname "$NOTIMER_DROPIN")"
+      { printf '# deck-hibernate: no systemd timer this sleep (%s)\n[Sleep]\nHibernateDelaySec=30d\nSuspendEstimationSec=30d\n' "${why:-own alarm}"
+        [[ -n $deny ]] && printf 'AllowHibernation=no\n'; } > "$NOTIMER_DROPIN"
+      if (( hib )); then
+        [[ -n $deny ]] && log "hook refusing hibernation ($deny) - staying awake"
+      elif [[ -n $why ]]; then log "hook $why - plain sleep, no hibernation alarm"
+      elif [[ -f $PAUSE_DROPIN || -f $GUARD_DROPIN ]]; then :   # plain suspend by design
+      elif (( d <= 0 )); then log "hook could not read the hibernate delay - no alarm, this sleep won't hibernate"
+      elif echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null && echo "+$d" > /sys/class/rtc/rtc0/wakealarm 2>/dev/null; then
+        echo $(( $(date +%s) + d )) > "$RUN_DIR/alarm"   # absolute: pre's own run time doesn't count
+        log "hook wake alarm in ${d}s ($(on_ac && echo charger || echo battery)), hibernating then"
+      else log "hook could not set the RTC wake alarm - this sleep won't hibernate"; fi
       wifi_pre
       ;;
     post)
-      # Order matters: boot counter first (cheap, critical), then Wi-Fi, then Bluetooth.
-      local pre mode j
+      # Order matters: boot counter first (cheap, critical), then queue any re-sleep, then repairs.
+      local pre mode j now
       pre=$(cat "$RUN_DIR/pre-epoch" 2>/dev/null || date +%s)
       j=$(journalctl --since "@$pre" -o cat 2>/dev/null)
-      if grep -qE "Image restored successfully|PM: hibernation: hibernation exit|returned from sleep operation 'hibernate'" <<<"$j"; then mode=hibernate
-      elif grep -qE "hibernation entry|Performing sleep operation 'hibernate'" <<<"$j"; then mode=hibernate-attempted
+      # "hibernation exit" is logged after a failed hibernation too, so it doesn't count as success.
+      if grep -qE "Image restored successfully|returned from sleep operation 'hibernate'" <<<"$j"; then mode=hibernate
+      elif grep -qE "hibernation entry|Performing sleep operation 'hibernate'" <<<"$j"; then mode=hibernate-failed
       elif grep -qE 'PM: suspend exit' <<<"$j"; then mode=suspend
       else mode=unknown; fi
-      log "post epoch=$(date +%s) $(battery_read) mode=$mode slept=$(( $(date +%s) - pre ))s"
+      now=$(date +%s)
+      log "post epoch=$now $(battery_read) mode=$mode slept=$(( now - pre ))s"
       [[ $mode == suspend ]] || reset_boot_counter
       # Our own alarm (see pre) fired: hibernate, plugged in or not. systemd took the wake for a
-      # person and returned. A wake well before the alarm is a person; leave it awake.
-      local slept retry=0 acd
-      slept=$(( $(date +%s) - pre ))
-      acd=$(cat "$RUN_DIR/acalarm" 2>/dev/null); rm -f "$RUN_DIR/acalarm"
-      if [[ $acd =~ ^[0-9]+$ ]]; then
+      # person and returned. A wake before the alarm is a person; leave it awake.
+      local slept retry=0 at
+      slept=$(( now - pre ))
+      at=$(cat "$RUN_DIR/alarm" 2>/dev/null); rm -f "$RUN_DIR/alarm"
+      if [[ $at =~ ^[0-9]+$ ]]; then
         echo 0 > /sys/class/rtc/rtc0/wakealarm 2>/dev/null
-        local win=0; (( slept >= acd - 3 && slept <= acd + 3 )) && win=1
-        [[ $(state_get simulate_early_wake) == 1 ]] && win=1   # testing: treat any wake as the alarm
+        # The RTC rounds down, so the alarm can fire up to 1 s early; resume and this hook take a
+        # few seconds after it.
+        local win=0; (( now >= at - 3 && now <= at + 60 )) && win=1
+        [[ $(state_get simulate_alarm_wake) == 1 ]] && win=1   # testing: treat any wake as the alarm
         if [[ $mode == suspend ]] && (( win )) && [[ ! -f $PAUSE_DROPIN && ! -f $GUARD_DROPIN ]]; then
-          retry=1; log "hook wake alarm (slept ${slept}s, delay ${acd}s, $(on_ac && echo charger || echo battery)) - hibernating now"
+          retry=1; log "hook wake alarm (slept ${slept}s, $(on_ac && echo charger || echo battery)) - hibernating now"
         fi
       fi
-      # Plugging the charger in can wake a sleeping Deck (unplugging doesn't), and it then stays awake
-      # with the screen on. Tell that apart from a power press by the wakeup counters: the AC adapter's
-      # moved, the power button's didn't. Then sleep again; that sleep gets a fresh alarm.
-      local resleep=0 pb pa nb na
-      read -r pb pa < "$RUN_DIR/pre-wake" 2>/dev/null; nb=$(wake_count "$WAKE_BTN"); na=$(wake_count "$WAKE_AC")
-      [[ $mode == suspend ]] && log "hook wake counters: button $pb->$nb, charger $pa->$na"
-      if [[ $mode == suspend && $retry == 0 && $acd =~ ^[0-9]+$ && $pb =~ ^[0-9]+$ && $pa =~ ^[0-9]+$ ]]          && (( nb == pb && na > pa )) && on_ac && [[ ! -f $PAUSE_DROPIN && ! -f $GUARD_DROPIN ]]; then
-        resleep=1; log "hook woken by the charger being plugged in (slept ${slept}s) - sleeping again in 10s"
-      fi
+      # Plugging the charger in can also wake it; that wake looks like a power press (see wake_snapshot),
+      # so it stays awake.
+      [[ $mode == suspend ]] && log "hook wake sources moved: $(wake_snapshot | grep -vxFf "$RUN_DIR/pre-wake-all" 2>/dev/null | tr '\n' ' ')"
+      [[ $mode == hibernate-failed ]] && log "hook hibernation FAILED (journalctl -b | grep -i hibernat)"
       [[ -f $TEST_DROPIN ]] && { rm -f "$TEST_DROPIN"; log "hook removed test delay drop-in"; }
-      rm -f "$NOTIMER_DROPIN" "$RUN_DIR/notimer"
+      rm -f "$NOTIMER_DROPIN"
+      (( retry )) && queue_sleep retry 3 hibernate
       wifi_post
       [[ $mode == hibernate ]] && amp_fix
       bt_fix
-      # Queue it outside this hook: we are inside the sleep transaction that is still finishing.
-      rm -f "$RUN_DIR/hibernating"; (( retry )) && touch "$RUN_DIR/hibernating"
-      (( retry )) && systemd-run --quiet --collect --on-active=3 --unit="deck-hibernate-retry-$(date +%s)" \
-        systemctl hibernate --check-inhibitors=no >/dev/null 2>&1
-      (( resleep )) && systemd-run --quiet --collect --on-active=10 --unit="deck-hibernate-resleep-$(date +%s)"         systemctl suspend --check-inhibitors=no >/dev/null 2>&1
       ;;
     *) die "usage: _hook pre|post" ;;
   esac
@@ -368,6 +381,7 @@ preflight() {
   for t in mkswap swapon swapoff dd systemctl journalctl busctl; do command -v "$t" >/dev/null || die "missing tool $t"; done
   [[ -x $SLEEP_BIN ]] || die "$SLEEP_BIN not found"
   [[ $(findmnt -no FSTYPE -T /home) == ext4 ]] || die "/home is not ext4"
+  [[ -f $(readlink -f "$0") ]] || die "run the downloaded file, not a pipe:  sudo bash deck-hibernate.sh install"
 }
 
 make_swap() { # $1 GiB
@@ -380,6 +394,8 @@ make_swap() { # $1 GiB
     (( ${used_kb:-0} + 1048576 < ${avail_kb:-0} )) || die "too much memory in use to resize swap safely. Close any running game, then try again."
     swapoff "$SWAPFILE" || die "could not turn off the old swapfile. Close any running game (or reboot), then try again."
   fi
+  # A resume_offset= from a guide points at the old file's blocks; a new file would make resume cold boot.
+  grep -q 'resume_offset=' /proc/cmdline && die "the kernel command line has resume_offset= (from a hibernation guide). Remove resume= and resume_offset= from /etc/default/grub, run sudo update-grub, reboot, then try again."
   info "Recreating $SWAPFILE at ${gib} GiB (a minute or two)..."
   rm -f "$SWAPFILE"
   dd if=/dev/zero of="$SWAPFILE" bs=1M count=$((gib * 1024)) status=progress conv=fsync || die "dd failed"
@@ -389,8 +405,9 @@ make_swap() { # $1 GiB
 }
 
 write_units() { # $1 delay
-  mkdir -p "$CONF_DIR" "$(dirname "$SLEEP_DROPIN")" "$(dirname "$SUSPEND_DROPIN")"
-  install -m 755 "$(readlink -f "$0")" "$SELF_COPY"
+  mkdir -p "$CONF_DIR" "$(dirname "$SLEEP_DROPIN")" "$(dirname "$SUSPEND_DROPIN")" "$(dirname "$HIBERNATE_DROPIN")" "$(dirname "$LOGIND_DROPIN")"
+  local src; src=$(readlink -f "$0")
+  [[ $src == "$SELF_COPY" ]] || install -m 755 "$src" "$SELF_COPY" || die "could not copy the script to $SELF_COPY"
   cat > "$SLEEP_DROPIN" <<EOF
 # deck-hibernate: re-enable SteamOS's own suspend-then-hibernate on Steam Deck
 [Sleep]
@@ -398,9 +415,8 @@ AllowSuspend=yes
 AllowHibernation=yes
 AllowSuspendThenHibernate=yes
 AllowHybridSleep=no
+# Read by the sleep hook, which arms its own wake alarm; systemd's timer is turned off every sleep.
 HibernateDelaySec=$1
-# Valve default: while charging, stay in normal sleep (never hibernate)
-HibernateOnACPower=no
 EOF
   cat > "$SUSPEND_DROPIN" <<EOF
 # deck-hibernate: every normal suspend (Steam menu, power button, lid) becomes suspend-then-hibernate
@@ -409,9 +425,17 @@ Environment=SYSTEMD_BYPASS_HIBERNATION_MEMORY_CHECK=1
 ExecStart=
 ExecStart=$SLEEP_BIN suspend-then-hibernate
 EOF
+  # Every real hibernation (the hook's, after its alarm) goes through logind and systemd-hibernate,
+  # which both refuse when free swap < memory in use. The kernel compresses the image, so it fits.
+  # logind picks this up at its next restart (next boot).
+  cat > "$HIBERNATE_DROPIN" <<EOF
+[Service]
+Environment=SYSTEMD_BYPASS_HIBERNATION_MEMORY_CHECK=1
+EOF
+  cp "$HIBERNATE_DROPIN" "$LOGIND_DROPIN"
   cat > "$HOOK_UNIT" <<EOF
 [Unit]
-Description=deck-hibernate sleep/resume hook (battery log, boot counter, bluetooth)
+Description=deck-hibernate sleep/resume hook (wake alarm, boot counter, Wi-Fi, speakers, Bluetooth)
 Before=sleep.target
 StopWhenUnneeded=yes
 
@@ -450,21 +474,23 @@ cmd_install() {
   [[ $gib =~ ^[0-9]+$ ]] || gib=$DEFAULT_SWAP_GIB
   delay=$(state_get delay); [[ -n $delay ]] || delay=$DEFAULT_DELAY
   while [[ $# -gt 0 ]]; do
-    case $1 in --swap-gib) gib=$2; shift 2;; --delay) delay=$2; shift 2;; -y|--yes) ASSUME_YES=1; shift;; *) die "unknown option $1";; esac
+    case $1 in --swap-gib) gib=${2:-}; shift 2;; --delay) delay=${2:-}; shift 2;; -y|--yes) ASSUME_YES=1; shift;; *) die "unknown option $1";; esac
   done
   [[ $gib =~ ^[0-9]+$ ]] || die "--swap-gib must be a number"
+  local us; us=$(systemd-analyze timespan "$delay" 2>/dev/null | sed -n 's/.*s: *\([0-9]\+\)$/\1/p' | head -n1)
+  [[ $us =~ ^[0-9]+$ ]] && (( us >= 60000000 )) || die "--delay must be a time of at least 1 minute, e.g. 10min or 1h (got '$delay')"
   preflight
   local cur; cur=$(swap_gib)
   say "${c_bld}deck-hibernate $VERSION install${c_off}"
   say "  Device: $(deck_model), RAM $(mem_gib) GiB, SteamOS $(. /etc/os-release; echo "$VERSION_ID")"
   say "  Swapfile $SWAPFILE: ${cur} GiB -> $(( cur >= gib ? cur : gib )) GiB"
-  say "  Hibernate after $delay of sleep on battery (never while charging)"
+  say "  Hibernate after $delay of sleep (on the charger too)"
   say "  Masks $VALVE_DISABLE_UNIT, adds sleep drop-ins + 2 services. No GRUB/bootloader changes."
   confirm "Proceed?" || die "aborted"
 
   mkdir -p "$CONF_DIR"; touch "$LOG"
   [[ -n $(state_get orig_swap_gib) ]] || state_set orig_swap_gib "$cur"
-  state_set delay "$delay"; state_set swap_gib "$gib"; state_set installed_version "$VERSION"
+  state_set delay "$delay"; state_set swap_gib "$gib"
 
   [[ -L $GUIDE_SYMLINK ]] && { info "Removing guide's symlink $GUIDE_SYMLINK"; rm -f "$GUIDE_SYMLINK"; }
   grep -q 'resume_offset=' /etc/default/grub 2>/dev/null && warn "/etc/default/grub has resume params from the guide; not needed anymore (harmless if they match)"
@@ -476,6 +502,7 @@ cmd_install() {
   write_units "$delay"
   systemctl daemon-reload
   systemctl enable deck-hibernate-sleephook.service deck-hibernate-guard.service >/dev/null 2>&1 || die "enable failed"
+  state_set installed_version "$VERSION"
   systemctl restart deck-hibernate-guard.service   # re-run checks now (start is a no-op if already ran this boot)
   log "install v$VERSION swap=$(swap_gib)G delay=$delay model=$(deck_model)"
 
@@ -490,20 +517,25 @@ cmd_uninstall() {
   need_root uninstall
   local keep_swap=0
   while [[ $# -gt 0 ]]; do case $1 in --keep-swap) keep_swap=1; shift;; -y|--yes) ASSUME_YES=1; shift;; *) die "unknown option $1";; esac; done
-  local orig; orig=$(state_get orig_swap_gib); orig=${orig:-1}
+  local orig; orig=$(state_get orig_swap_gib); orig=${orig:-0}
   (( orig < 1 )) && keep_swap=1   # no usable original size recorded: leave the swapfile alone
   say "Removes deck-hibernate and restores Valve's default (hibernation disabled on Deck)."
   (( keep_swap )) || say "Swapfile shrinks back to ${orig} GiB (--keep-swap to keep it)."
   confirm "Proceed?" || die "aborted"
   systemctl disable deck-hibernate-sleephook.service deck-hibernate-guard.service >/dev/null 2>&1
-  rm -f "$HOOK_UNIT" "$GUARD_UNIT" "$SLEEP_DROPIN" "$SUSPEND_DROPIN" "$PAUSE_DROPIN" "$GUARD_DROPIN" "$TEST_DROPIN" "$NOTIMER_DROPIN"
-  rmdir --ignore-fail-on-non-empty "$(dirname "$SUSPEND_DROPIN")" 2>/dev/null
+  systemctl stop --no-block 'deck-hibernate-retry-*' >/dev/null 2>&1
+  rm -f "$HOOK_UNIT" "$GUARD_UNIT" "$SLEEP_DROPIN" "$SUSPEND_DROPIN" "$HIBERNATE_DROPIN" "$LOGIND_DROPIN" "$PAUSE_DROPIN" "$GUARD_DROPIN" "$TEST_DROPIN" "$NOTIMER_DROPIN"
+  rmdir --ignore-fail-on-non-empty "$(dirname "$SUSPEND_DROPIN")" "$(dirname "$HIBERNATE_DROPIN")" "$(dirname "$LOGIND_DROPIN")" 2>/dev/null
   systemctl unmask "$VALVE_DISABLE_UNIT" >/dev/null 2>&1
   systemctl daemon-reload
   systemctl start "$VALVE_DISABLE_UNIT" 2>/dev/null   # recreates Valve's nohibernate drop-in
   log "uninstall"
   if (( ! keep_swap )) && (( $(swap_gib) > orig )); then
-    ( make_swap "$orig" ) || warn "swapfile left at $(swap_gib) GiB. Shrink later with: sudo bash $0 uninstall"
+    if ! ( make_swap "$orig" ); then
+      # Keep the script and the recorded size so the shrink can be retried.
+      rm -rf "$RUN_DIR"
+      warn "swapfile left at $(swap_gib) GiB. Close running games, then: sudo $SELF_COPY uninstall"; return 1
+    fi
   fi
   rm -rf "$CONF_DIR" "$RUN_DIR"
   info "${c_grn}Uninstalled.${c_off} Log kept at $LOG."
@@ -524,7 +556,7 @@ ExecStart=%s suspend
 cmd_unpause() {
   need_root unpause
   rm -f "$PAUSE_DROPIN"; systemctl daemon-reload; log "unpause"
-  info "Unpaused: sleep hibernates after $(sed -n 's/^HibernateDelaySec=//p' "$SLEEP_DROPIN" 2>/dev/null) on battery."
+  info "Unpaused: sleep hibernates after $(sed -n 's/^HibernateDelaySec=//p' "$SLEEP_DROPIN" 2>/dev/null)."
 }
 
 # ---------------------------------------------------------------- status
@@ -610,10 +642,12 @@ cmd_test() {
       log "test hibernate"; sync; systemctl hibernate ;;
     sth)
       local s=${2:-60}
+      [[ $s =~ ^[0-9]+$ ]] && (( s >= 30 )) || die "seconds must be a number, at least 30"
       mkdir -p "$(dirname "$TEST_DROPIN")"; printf '[Sleep]\nHibernateDelaySec=%ss\n' "$s" > "$TEST_DROPIN"
       say "Sleeping; hibernates after ${s}s. Wait ~$((s+40))s after screen off, then press POWER."
       confirm "Sleep now?" || { rm -f "$TEST_DROPIN"; exit 0; }
-      log "test sth delay=${s}s"; sync; systemctl suspend ;;
+      log "test sth delay=${s}s"; sync
+      systemctl suspend || { rm -f "$TEST_DROPIN"; die "suspend refused"; } ;;
     *) die "usage: $0 test hibernate | test sth [seconds]" ;;
   esac
 }

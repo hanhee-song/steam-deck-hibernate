@@ -8,7 +8,7 @@ Notes:
 - Resuming from hibernation takes about 20 seconds.
 - Requires SteamOS 3.9 or newer and about 25 GB free.
 - I've only tested it on an LCD Deck. It should work on an OLED.
-- `uninstall` removes everything.
+- `uninstall` removes everything except its log.
 
 ## Install
 
@@ -35,6 +35,7 @@ Use sleep the same way as before.
 ## What to expect
 
 - 10 minutes after you put it to sleep, the Deck wakes itself up for a few seconds (the screen may turn on), then hibernates and powers off. This is normal. Leave it alone and it'll finish on its own.
+- Plugging in the charger can wake a sleeping Deck. Put it back to sleep.
 - After a hibernation, the screen stays black for about 20 seconds after you press power. Press once and wait.
 - If you press power while it's still saving (right after it went to sleep), it can take up to 30 seconds to respond.
 - Wi-Fi takes a few seconds to come back.
@@ -51,7 +52,8 @@ Run in Konsole:
 | Change the delay (e.g. 30 minutes) | `sudo /etc/deck-hibernate/deck-hibernate.sh install --delay 30min` |
 | Pause | `sudo /etc/deck-hibernate/deck-hibernate.sh pause` |
 | Resume | `sudo /etc/deck-hibernate/deck-hibernate.sh unpause` |
-| Uninstall (frees the 20 GB) | `sudo /etc/deck-hibernate/deck-hibernate.sh uninstall` |
+| Update to the latest version | Download it again (install step 4), then `sudo bash deck-hibernate.sh install` |
+| Uninstall (frees the swap space) | `sudo /etc/deck-hibernate/deck-hibernate.sh uninstall` |
 
 ## Troubleshooting
 
@@ -63,7 +65,7 @@ Run in Konsole:
 
 ## How it works
 
-SteamOS ships with hibernation support but Valve turns it off on the Deck. This turns it back on and works around the problems that come with it (Wi-Fi not coming back, the timer occasionally not firing, and a few others). It doesn't modify the bootloader or anything under `/usr`. A check runs at every boot, and if something's off (after an update, for example) it falls back to normal sleep until you reinstall.
+SteamOS ships with hibernation support but Valve turns it off on the Deck. This turns it back on and works around the problems that come with it (Wi-Fi and the speakers not coming back, no hibernation on the charger, and a few others). It doesn't modify the bootloader or anything under `/usr`. A check runs at every boot, and if something's off (after an update, for example) it falls back to normal sleep until you reinstall.
 
 It changes system settings, so use at your own risk. `uninstall` reverts all of it.
 
